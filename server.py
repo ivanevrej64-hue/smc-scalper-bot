@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.21"
+VERSION = "2.4.22"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -1917,6 +1917,89 @@ def _live_decision_audit(signal_data):
 # The sole data source is the live scan's already-downloaded H1/M15/M5/M1.
 # No real, DEMO or retrospective broker fills are created.
 
+def _shadow_joint_blocker_audit(baseline_parts, altered_parts, baseline_signal,
+                                shadow_signal, baseline_score, shadow_score):
+    """Read-only, one-change M5 joint blocker audit, using downloaded data only.
+
+    Primary stage is a mutually exclusive funnel; joint blockers overlap.
+    This is diagnostic evidence, NOT an executable recommendation.
+    """
+    ordered = ("H1", "M15", "M5", "M1")
+    fallback_applied = (
+        baseline_parts["M5"]["signal"] == "WAIT"
+        and altered_parts["M5"]["signal"] in ("CALL", "PUT")
+    )
+    direction = altered_parts["M5"]["signal"] if fallback_applied else None
+    per_tf = {}
+    joint = []
+    waits = []
+    opposites = []
+    for tf in ordered:
+        item = altered_parts[tf]
+        signal = str(item.get("signal", "UNKNOWN"))
+        if direction is None:
+            gate = "NOT_APPLICABLE"
+        elif signal == "WAIT":
+            gate = "WAIT"
+            waits.append(tf)
+            joint.append(f"{tf}_WAIT")
+        elif signal in ("CALL", "PUT") and signal != direction:
+            gate = "OPPOSITE"
+            opposites.append(tf)
+            joint.append(f"{tf}_OPPOSITE")
+        elif signal == direction:
+            gate = "ALIGNED"
+        else:
+            gate = "UNKNOWN"
+            joint.append(f"{tf}_UNKNOWN")
+        diag = item.get("diagnostics") or {}
+        per_tf[tf] = {
+            "signal": signal,
+            "gate_vs_m5_fallback": gate,
+            "reason": item.get("reason"),
+        }
+        if tf == "H1":
+            per_tf[tf]["block_reason"] = item.get("block_reason")
+        elif tf == "M15":
+            per_tf[tf]["reason_code"] = item.get("diagnostic_reason_code")
+            per_tf[tf]["memory_status"] = item.get("memory_status")
+        elif tf == "M5":
+            per_tf[tf]["original_signal"] = baseline_parts["M5"].get("signal")
+            per_tf[tf]["fvg_reason"] = (diag.get("fvg") or {}).get("reason")
+            per_tf[tf]["order_block_reason"] = (diag.get("order_block") or {}).get("reason")
+        elif tf == "M1":
+            per_tf[tf]["failed_checks"] = list(item.get("failed_checks") or [])
+
+    threshold = int(MIN_SCORE)
+    score_delta = {
+        side: int(shadow_score.get(side, 0)) - int(baseline_score.get(side, 0))
+        for side in ("CALL", "PUT")
+    }
+    if direction and not joint and int(shadow_score.get(direction, 0)) < threshold:
+        joint.append("SCORE_BELOW_70")
+    primary = _classify_evaluation_stage({"analysis": altered_parts, "signal": shadow_signal})
+    # If the baseline and alternative are unchanged, this still reports what
+    # would block the final signal, but it is not a fallback-attributed case.
+    return make_json_safe({
+        "schema": "v2.4.22_joint_shadow_blockers_v1",
+        "fallback_applied": fallback_applied,
+        "fallback_direction": direction,
+        "baseline_raw_signal": baseline_signal,
+        "alternative_raw_signal": shadow_signal,
+        "baseline_score": {side: int(baseline_score.get(side, 0)) for side in ("CALL", "PUT")},
+        "shadow_score": {side: int(shadow_score.get(side, 0)) for side in ("CALL", "PUT")},
+        "score_delta": score_delta,
+        "minimum_required": threshold,
+        "primary_stage": primary,
+        "joint_blockers": joint,
+        "wait_timeframes": waits,
+        "opposite_timeframes": opposites,
+        "per_timeframe": per_tf,
+        "all_timeframes_aligned_with_fallback": bool(direction) and not waits and not opposites,
+        "read_only": True,
+    })
+
+
 def _shadow_m5_observation(base_result, market_data, freshness, observed_at_utc,
                            raw_signal, candle_time, reference_close):
     baseline_parts = base_result["analysis"]
@@ -1937,6 +2020,16 @@ def _shadow_m5_observation(base_result, market_data, freshness, observed_at_utc,
         baseline_parts, {"5min": market_data["5min"]}, "m5_ema_trend_fallback"
     )
     alternative, alternative_score = _research_decision(altered_parts)
+    # Isolation guard: even a future research-code edit cannot silently change
+    # H1/M15/M1 inside the M5-only shadow variant.
+    if any(altered_parts[tf] != baseline_parts[tf] for tf in ("H1", "M15", "M1")):
+        logger.error("SHADOW_COMPONENT_MISMATCH: non-M5 component was altered")
+        return {"variant": "m5_ema_trend_fallback", "status": "SHADOW_COMPONENT_MISMATCH",
+                "candidate": False, "reference_outcome_status": "UNAVAILABLE"}
+    blocker_audit = _shadow_joint_blocker_audit(
+        baseline_parts, altered_parts, raw_signal, alternative,
+        reconstructed_score, alternative_score,
+    )
     signal_available = pd.Timestamp(candle_time).tz_convert("UTC") + TIMEFRAMES["1min"]
     expiry_at = signal_available + TIMEFRAMES["1min"]
     age = float((pd.Timestamp(observed_at_utc) - signal_available).total_seconds())
@@ -1951,6 +2044,7 @@ def _shadow_m5_observation(base_result, market_data, freshness, observed_at_utc,
         "fallback_applied": baseline_parts["M5"]["signal"] == "WAIT" and altered_parts["M5"]["signal"] in ("CALL", "PUT"),
         "changed_decision_vs_baseline": alternative != raw_signal,
         "score": alternative_score,
+        "blocker_audit_v2422": blocker_audit,
         "candidate": alternative in ("CALL", "PUT"),
         "signal_candle_open_utc": candle_time,
         "reference_entry_at_utc": signal_available.isoformat(),
@@ -1981,6 +2075,17 @@ def _shadow_finalize_observation(observation, timing, expiry_timeframe):
         and 0 <= float(timing["signal_age_seconds"]) <= PAPER_MAX_SIGNAL_AGE_SECONDS
     )
     item["observed_age_seconds"] = timing.get("signal_age_seconds")
+    # Classification for the audit is independent of trade eligibility:
+    # a fresh WAIT must still count toward overlap statistics.
+    age = timing.get("signal_age_seconds")
+    item["freshness_at_scan_v2422"] = (
+        "FRESH" if (
+            item.get("eligible_freshness_initial")
+            and timing.get("status") == "FRESH"
+            and isinstance(age, (int, float))
+            and 0 <= float(age) <= PAPER_MAX_SIGNAL_AGE_SECONDS
+        ) else "STALE_OR_NOT_CLOSED"
+    )
     item["reference_outcome_status"] = (
         "PENDING_REFERENCE_CLOSE" if item["eligible"]
         else "REJECTED_STALE" if item.get("candidate") and (
@@ -2040,6 +2145,110 @@ def _paper_shadow_settle_pending(pair, closed_m1):
                                  WHERE id=?""", (json.dumps(make_json_safe(payload), ensure_ascii=False), row["id"]))
             count += 1
     return count
+
+
+def _paper_shadow_blocker_summary(rows, hours, truncated=False):
+    """Joint evidence only from v2.4.22 telemetry; never backfill legacy rows.
+
+    One observation may have multiple simultaneous blockers.  Count fresh
+    finalized scans independently of whether they produce a trade candidate.
+    """
+    from collections import Counter
+    primary, joint, combinations = Counter(), Counter(), Counter()
+    wait_tf, opposite_tf, h1_reasons, m15_reasons, m1_checks = (
+        Counter() for _ in range(5)
+    )
+    fallback_dir, score_changes, before_scores, after_scores = Counter(), [], [], []
+    observations = detailed = applied = applied_detailed = fresh = stale = legacy_applied = 0
+    changed = fresh_candidates = 0
+    for row in rows:
+        payload = _paper_parse_diagnostic_payload(row["last_candles_json"])
+        obs = payload.get("_v2421_shadow")
+        if not isinstance(obs, dict):
+            continue
+        observations += 1
+        if obs.get("status") != "OBSERVED":
+            continue  # mismatch/error observations are not valid fallback evidence
+        audit = obs.get("blocker_audit_v2422")
+        valid = isinstance(audit, dict) and audit.get("schema") == "v2.4.22_joint_shadow_blockers_v1"
+        if valid:
+            detailed += 1
+        if not obs.get("fallback_applied"):
+            continue
+        applied += 1
+        if not valid:
+            legacy_applied += 1
+            continue
+        applied_detailed += 1
+        if obs.get("freshness_at_scan_v2422") != "FRESH":
+            stale += 1
+            continue
+        fresh += 1
+        if obs.get("changed_decision_vs_baseline"):
+            changed += 1
+        if obs.get("candidate"):
+            fresh_candidates += 1
+        fallback_dir[str(audit.get("fallback_direction") or "UNKNOWN")] += 1
+        primary[str(audit.get("primary_stage") or "UNKNOWN")] += 1
+        reasons = list(audit.get("joint_blockers") or [])
+        for name in set(reasons):
+            joint[str(name)] += 1
+        combinations[" + ".join(reasons) if reasons else "NO_BLOCKERS"] += 1
+        for tf in set(audit.get("wait_timeframes") or []):
+            wait_tf[str(tf)] += 1
+        for tf in set(audit.get("opposite_timeframes") or []):
+            opposite_tf[str(tf)] += 1
+        per_tf = audit.get("per_timeframe") or {}
+        h1 = per_tf.get("H1") or {}
+        m15 = per_tf.get("M15") or {}
+        m1 = per_tf.get("M1") or {}
+        if h1.get("gate_vs_m5_fallback") != "ALIGNED":
+            h1_reasons[str(h1.get("block_reason") or h1.get("reason") or "UNKNOWN")] += 1
+        if m15.get("gate_vs_m5_fallback") != "ALIGNED":
+            m15_reasons[str(m15.get("reason_code") or m15.get("reason") or "UNKNOWN")] += 1
+        if m1.get("gate_vs_m5_fallback") != "ALIGNED":
+            for name in set(m1.get("failed_checks") or []):
+                m1_checks[str(name)] += 1
+        side = audit.get("fallback_direction")
+        if side in ("CALL", "PUT"):
+            score_changes.append(int((audit.get("score_delta") or {}).get(side, 0)))
+            before_scores.append(int((audit.get("baseline_score") or {}).get(side, 0)))
+            after_scores.append(int((audit.get("shadow_score") or {}).get(side, 0)))
+    avg = lambda values: round(sum(values) / len(values), 2) if values else None
+    return {
+        "version": VERSION,
+        "variant": "m5_ema_trend_fallback",
+        "window_hours": int(hours),
+        "scans_examined": len(rows),
+        "truncated_to_safety_limit": bool(truncated),
+        "shadow_observations_all_versions": observations,
+        "observations_with_v2422_audit": detailed,
+        "fallback_applied_all_versions": applied,
+        "fallback_with_v2422_audit": applied_detailed,
+        "legacy_fallback_without_joint_audit": legacy_applied,
+        "fallback_applied_fresh_only": fresh,
+        "fallback_applied_stale_only": stale,
+        "changed_final_decisions_fresh_only": changed,
+        "fresh_fallback_candidates": fresh_candidates,
+        "fallback_directions_fresh_only": dict(fallback_dir),
+        "primary_stages_fresh_only": dict(primary),
+        "joint_blockers_fresh_only": dict(joint),
+        "joint_blocker_combinations_fresh_only": dict(combinations),
+        "wait_timeframes_fresh_only": dict(wait_tf),
+        "opposite_timeframes_fresh_only": dict(opposite_tf),
+        "h1_block_reasons_fresh_only": dict(h1_reasons),
+        "m15_block_reasons_fresh_only": dict(m15_reasons),
+        "m1_failed_checks_fresh_only": dict(m1_checks),
+        "scores_fresh_fallback_direction": {
+            "baseline_avg": avg(before_scores),
+            "shadow_avg": avg(after_scores),
+            "delta_avg": avg(score_changes),
+            "minimum_required": MIN_SCORE,
+        },
+        "actual_broker_entries": 0,
+        "api_credits_spent_by_diagnostics": 0,
+        "note": "One fresh scan may have several joint blockers; only v2.4.22 rows are counted in detailed statistics. Legacy rows are not reconstructed. No real/DEMO trades, no provider calls, no evidence of profitability.",
+    }
 
 
 def _paper_shadow_summary(rows, hours, truncated=False):
@@ -2109,6 +2318,7 @@ def _paper_shadow_summary(rows, hours, truncated=False):
         "avg_age_of_eligible_candidates_seconds": round(sum(ages)/len(ages), 2) if ages else None,
         "actual_broker_entries": 0,
         "api_credits_spent_by_shadow": 0,
+        "joint_blocker_analysis_v2422": _paper_shadow_blocker_summary(rows, hours, truncated),
         "note": "Shadow does not place DEMO/real trades. Reference WIN/LOSS uses previous M1 close as hypothetical entry and next M1 close as exit, NOT an observable broker fill at signal receipt. Only authenticated scheduled scans are measured.",
     }
 
@@ -4737,6 +4947,9 @@ def api_health():
         "m5_shadow_reference_settlement": "CLOSED_M1_CANDLE_PROXY_ONLY",
         "m5_shadow_additional_td_credits": 0,
         "shadow_live_and_paper_rules_unchanged": True,
+        "m5_shadow_joint_blocker_audit_v2422": True,
+        "m5_shadow_joint_blocker_report_v2422": True,
+        "m5_shadow_joint_blockers_no_extra_td_credits": True,
     }
 
 
@@ -5090,12 +5303,17 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["decision_audit"] = candles.get("_v2419_decision_audit")
             item["live_pipeline"] = candles.get("_v2419_live_pipeline")
             item["shadow_observation"] = candles.get("_v2421_shadow")
+            item["shadow_blockers_v2422"] = (
+                (candles.get("_v2421_shadow") or {}).get("blocker_audit_v2422")
+                if isinstance(candles.get("_v2421_shadow"), dict) else None
+            )
         except (ValueError, TypeError, AttributeError):
             item["m1_provider_diagnostics"] = None
             item["m1_refresh"] = None
             item["decision_audit"] = None
             item["live_pipeline"] = None
             item["shadow_observation"] = None
+            item["shadow_blockers_v2422"] = None
         runs.append(item)
     return {
         "version": VERSION,
@@ -5133,6 +5351,25 @@ def paper_shadow(hours: int = Query(default=24, ge=1, le=168)):
         "version": VERSION,
         "mode": "DEMO_ONLY",
         "statistics": _paper_query_shadow_summary(hours=hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
+@app.get("/api/paper/shadow/blockers", dependencies=[Depends(_paper_auth)])
+def paper_shadow_blockers(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only joint blockers for v2.4.22 shadow; no Twelve Data credits."""
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    cap = 5000
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT last_candles_json FROM paper_scan_runs
+            WHERE scanned_at_utc >= ? ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "DEMO_ONLY",
+        "statistics": _paper_shadow_blocker_summary(rows[:cap], hours, len(rows) > cap),
         "twelvedata_budget": _td_quota_snapshot(),
     })
 
