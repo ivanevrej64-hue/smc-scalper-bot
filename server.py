@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.23"
+VERSION = "2.4.24"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -2353,6 +2353,312 @@ def _paper_query_shadow_summary(hours=24):
     return _paper_shadow_summary(rows[:cap], hours, truncated=len(rows) > cap)
 
 
+
+# ==================================================
+# v2.4.24 — M5 EMA + M1 THREE-BAR FORWARD SHADOW (NO EXECUTION)
+# ==================================================
+# Only invoked by authenticated paper scans; same closed TF candles as baseline.
+# No additional Twelve Data calls, no broker orders or historical fills.
+V2424_COMBO_NAMESPACE = "_v2424_combo_shadow"
+V2424_COMBO_SCHEMA = "v2.4.24_m5_ema_plus_m1_three_shadow_v1"
+
+
+def _shadow_combo_observation(base_result, market_data, freshness,
+                              observed_at_utc, raw_signal, candle_time, reference_close):
+    """Read-only research on the SAME as-of market snapshot as the baseline.
+
+    H1 and M15 must be byte-for-byte logically unchanged. The M5 and M1
+    modifications are exclusively the already-tested historical study rules.
+    A disagreement between reconstructed and real base aborts the study.
+    """
+    baseline_parts = base_result["analysis"]
+    reconstructed, baseline_scores = _research_decision(baseline_parts)
+    real_scores = base_result.get("score") or {}
+    if (reconstructed != raw_signal or any(
+            baseline_scores[side] != real_scores.get(side)
+            for side in ("CALL", "PUT"))):
+        logger.error("COMBO_SHADOW_BASELINE_MISMATCH")
+        return {"schema": V2424_COMBO_SCHEMA, "status": "BASELINE_MISMATCH",
+                "candidate": False, "no_actual_entry_or_broker_execution": True}
+    windows = {"1min": market_data["1min"], "5min": market_data["5min"]}
+    m5_parts = _m1_m15_research_parts(baseline_parts, windows, "m5_ema_control")
+    combo_parts = _m1_m15_research_parts(baseline_parts, windows, "m5_ema_plus_m1_three")
+    if (any(comparison[tf] != baseline_parts[tf] for comparison in (m5_parts, combo_parts)
+            for tf in ("H1", "M15"))
+            or combo_parts["M5"] != m5_parts["M5"]
+            or m5_parts["M1"] != baseline_parts["M1"]):
+        logger.error("COMBO_SHADOW_COMPONENT_INTEGRITY_FAILURE")
+        return {"schema": V2424_COMBO_SCHEMA, "status": "COMPONENT_MISMATCH",
+                "candidate": False, "no_actual_entry_or_broker_execution": True}
+    m5_signal, m5_scores = _research_decision(m5_parts)
+    combo_signal, combo_scores = _research_decision(combo_parts)
+    available_at = pd.Timestamp(candle_time).tz_convert("UTC") + TIMEFRAMES["1min"]
+    expiry_at = available_at + TIMEFRAMES["1min"]
+    age = (pd.Timestamp(observed_at_utc) - available_at).total_seconds()
+    combo_candidate = combo_signal in ("CALL", "PUT")
+    reasons = []
+    side = combo_parts["M5"].get("signal")
+    if side not in ("CALL", "PUT"):
+        side = combo_parts["M1"].get("signal")
+    if side in ("CALL", "PUT"):
+        for tf in ("H1", "M15", "M5", "M1"):
+            tf_signal = combo_parts[tf].get("signal")
+            if tf_signal == "WAIT":
+                reasons.append(f"{tf}_WAIT")
+            elif tf_signal in ("CALL", "PUT") and tf_signal != side:
+                reasons.append(f"{tf}_OPPOSITE")
+        if not reasons and combo_scores[side] < MIN_SCORE:
+            reasons.append("SCORE_BELOW_70")
+    else:
+        reasons.append("NO_DIRECTION")
+    return make_json_safe({
+        "schema": V2424_COMBO_SCHEMA,
+        "variant": "m5_ema_plus_m1_three",
+        "status": "OBSERVED",
+        "baseline_raw_signal": raw_signal,
+        "m5_only_raw_signal": m5_signal,
+        "combo_raw_signal": combo_signal,
+        "baseline_m5_signal": baseline_parts["M5"].get("signal"),
+        "m5_only_m5_signal": m5_parts["M5"].get("signal"),
+        "baseline_m1_signal": baseline_parts["M1"].get("signal"),
+        "combo_m1_signal": combo_parts["M1"].get("signal"),
+        "m5_fallback_applied": baseline_parts["M5"].get("signal") == "WAIT" and m5_parts["M5"].get("signal") in ("CALL", "PUT"),
+        "m1_three_applied": baseline_parts["M1"].get("signal") == "WAIT" and combo_parts["M1"].get("signal") in ("CALL", "PUT"),
+        "changed_vs_baseline": combo_signal != raw_signal,
+        "changed_vs_m5_control": combo_signal != m5_signal,
+        "candidate": combo_candidate,
+        "incremental_candidate_vs_baseline": combo_candidate and combo_signal != raw_signal,
+        "incremental_candidate_vs_m5_control": combo_candidate and combo_signal != m5_signal,
+        "scores": {"baseline": baseline_scores, "m5_control": m5_scores, "combo": combo_scores},
+        "joint_blockers_vs_candidate_direction": reasons,
+        "per_timeframe_signals": {tf: combo_parts[tf].get("signal") for tf in ("H1", "M15", "M5", "M1")},
+        "signal_candle_open_utc": candle_time,
+        "reference_entry_at_utc": available_at.isoformat(),
+        "reference_expiry_at_utc": expiry_at.isoformat(),
+        "reference_entry_close": float(reference_close),
+        "observed_at_utc": _paper_iso(observed_at_utc),
+        "observed_age_seconds": round(float(age), 3),
+        "eligible_freshness_initial": freshness.get("status") == "FRESH",
+        "reference_outcome_status": "UNDETERMINED",
+        "no_actual_entry_or_broker_execution": True,
+        "api_credits_spent": 0,
+    })
+
+
+def _shadow_combo_finalize(observation, timing, expiry_timeframe):
+    """Use exactly the established M1 30s gate; never upgrade stale data."""
+    item = _shadow_finalize_observation(observation, timing, expiry_timeframe)
+    if item is None:
+        return None
+    item = dict(item)
+    item["freshness_at_scan_v2424"] = item.pop("freshness_at_scan_v2422", "UNAVAILABLE")
+    return make_json_safe(item)
+
+
+def _paper_combo_settle_pending(pair, closed_m1):
+    """Idempotent next-closed-M1 candle-close proxy, never a broker fill.
+
+    Called only AFTER a baseline scan receipt has committed. It cannot
+    cause the primary scan to return 503. No Twelve Data calls.
+    """
+    import json
+    if not closed_m1:
+        return 0
+    closes = {_paper_iso(t): float(price) for t, price in closed_m1.items()}
+    latest_open = max(pd.Timestamp(t) for t in closes)
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=4))
+    settled = 0
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT id, last_candles_json FROM paper_scan_runs
+            WHERE pair=? AND scanned_at_utc>=? AND last_candles_json LIKE ?
+            ORDER BY scanned_at_utc DESC LIMIT 150
+        """, (pair, cutoff, '%"_v2424_combo_shadow"%')).fetchall()
+        for row in rows:
+            payload = _paper_parse_diagnostic_payload(row["last_candles_json"])
+            obs = payload.get(V2424_COMBO_NAMESPACE)
+            if (not isinstance(obs, dict) or obs.get("schema") != V2424_COMBO_SCHEMA
+                    or not obs.get("eligible")
+                    or obs.get("reference_outcome_status") != "PENDING_REFERENCE_CLOSE"):
+                continue
+            expiry_at = pd.Timestamp(obs["reference_expiry_at_utc"])
+            expiry_open = expiry_at - TIMEFRAMES["1min"]
+            if expiry_open > latest_open:
+                continue
+            close = closes.get(_paper_iso(expiry_open))
+            if close is None:
+                continue  # do not impute from older/newer candles
+            obs["reference_outcome"] = _expiry_outcome(
+                obs["combo_raw_signal"], float(obs["reference_entry_close"]), float(close))
+            obs["reference_outcome_status"] = "SETTLED_CANDLE_CLOSE_PROXY"
+            obs["reference_exit_close"] = float(close)
+            obs["reference_settled_at_utc"] = _paper_iso(_paper_now())
+            obs["no_actual_entry_or_broker_execution"] = True
+            payload[V2424_COMBO_NAMESPACE] = obs
+            _paper_exec(conn, "UPDATE paper_scan_runs SET last_candles_json=? WHERE id=?",
+                        (json.dumps(make_json_safe(payload), ensure_ascii=False), row["id"]))
+            settled += 1
+    return settled
+
+
+def _paper_combo_summary(rows, hours, truncated=False):
+    """Forward-only counters for 2.4.24; counts no historic legacy rows."""
+    from collections import Counter
+    counts = Counter()
+    directions = Counter()
+    blockers = Counter()
+    outcome = Counter()
+    ages = []
+    unique_candle_candidates = set()
+    for row in rows:
+        obs = _paper_parse_diagnostic_payload(row["last_candles_json"]).get(V2424_COMBO_NAMESPACE)
+        if not isinstance(obs, dict) or obs.get("schema") != V2424_COMBO_SCHEMA:
+            continue
+        counts["observations"] += 1
+        if obs.get("status") != "OBSERVED":
+            counts["errors_or_mismatches"] += 1
+            continue
+        if obs.get("m5_fallback_applied"):
+            counts["m5_fallback_applied"] += 1
+        if obs.get("m1_three_applied"):
+            counts["m1_three_applied"] += 1
+        fresh = obs.get("freshness_at_scan_v2424") == "FRESH"
+        counts["fresh_observations" if fresh else "stale_or_non_m1_observations"] += 1
+        if not fresh:
+            continue
+        directions[str(obs.get("combo_raw_signal") or "UNKNOWN")] += 1
+        for reason in set(obs.get("joint_blockers_vs_candidate_direction") or []):
+            blockers[str(reason)] += 1
+        if obs.get("changed_vs_baseline"):
+            counts["changed_vs_baseline_fresh"] += 1
+        if obs.get("changed_vs_m5_control"):
+            counts["changed_vs_m5_control_fresh"] += 1
+        if not obs.get("candidate"):
+            continue
+        counts["fresh_candidates"] += 1
+        if obs.get("incremental_candidate_vs_baseline"):
+            counts["incremental_vs_baseline_fresh"] += 1
+        if obs.get("incremental_candidate_vs_m5_control"):
+            counts["incremental_vs_m5_control_fresh"] += 1
+        # Multiple authenticated calls on one M1 bar are not independent events.
+        unique_candle_candidates.add((obs.get("signal_candle_open_utc"),obs.get("combo_raw_signal")))
+        if obs.get("eligible"):
+            counts["eligible_fresh_candidates"] += 1
+            age = obs.get("observed_age_seconds")
+            if isinstance(age, (int, float)):
+                ages.append(float(age))
+            status = obs.get("reference_outcome_status")
+            if status == "PENDING_REFERENCE_CLOSE":
+                counts["pending_reference_close"] += 1
+            elif status == "SETTLED_CANDLE_CLOSE_PROXY":
+                counts["settled_reference_close"] += 1
+                outcome[str(obs.get("reference_outcome") or "UNKNOWN")] += 1
+    return {
+        "version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "schema": V2424_COMBO_SCHEMA, "window_hours": int(hours),
+        "scans_examined": len(rows), "truncated_to_safety_limit": bool(truncated),
+        "observations_with_v2424": counts["observations"],
+        "errors_or_mismatches": counts["errors_or_mismatches"],
+        "fresh_observations": counts["fresh_observations"],
+        "stale_or_non_m1_observations": counts["stale_or_non_m1_observations"],
+        "m5_fallback_applied_all": counts["m5_fallback_applied"],
+        "m1_three_applied_all": counts["m1_three_applied"],
+        "changed_vs_baseline_fresh": counts["changed_vs_baseline_fresh"],
+        "changed_vs_m5_control_fresh": counts["changed_vs_m5_control_fresh"],
+        "fresh_candidates": counts["fresh_candidates"],
+        "unique_fresh_candidate_candles": len(unique_candle_candidates),
+        "incremental_vs_baseline_fresh": counts["incremental_vs_baseline_fresh"],
+        "incremental_vs_m5_control_fresh": counts["incremental_vs_m5_control_fresh"],
+        "eligible_fresh_candidates": counts["eligible_fresh_candidates"],
+        "pending_reference_close": counts["pending_reference_close"],
+        "settled_reference_close": counts["settled_reference_close"],
+        "candle_close_reference_outcomes_not_broker": dict(outcome),
+        "avg_eligible_signal_age_seconds": round(sum(ages) / len(ages), 3) if ages else None,
+        "fresh_combo_raw_signals": dict(directions),
+        "fresh_joint_blockers": dict(blockers),
+        "actual_broker_entries": 0, "additional_twelvedata_credits": 0,
+        "note": "Only fresh authenticated scans of 2.4.24 are measured. An observed WAIT is NOT a missed historical signal. WIN/LOSS is a next-closed-M1 candle proxy, not executable broker performance.",
+    }
+
+
+def _paper_query_combo_summary(hours=24):
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    cap = 5000
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT last_candles_json FROM paper_scan_runs
+            WHERE scanned_at_utc >= ? ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap+1)).fetchall()
+    return _paper_combo_summary(rows[:cap], hours, truncated=len(rows) > cap)
+
+
+def _paper_schedule_summary(rows, hours, expected_interval_minutes=10, truncated=False):
+    """Measure RECORDED authenticated scan cadence, not external cron promises.
+
+    This cannot enumerate the M1 signals between requests. Do not fabricate
+    'missed trades'. Manual scans and scheduled scans are indistinguishable.
+    """
+    from collections import Counter
+    parsed = [dict(row) for row in rows]
+    parsed.sort(key=lambda row: row["scanned_at_utc"])
+    instants = [pd.Timestamp(row["scanned_at_utc"]).tz_convert("UTC") for row in parsed]
+    intervals = [round(float((b-a).total_seconds()) / 60, 3)
+                 for a,b in zip(instants,instants[1:])]
+    fresh = sum(row.get("freshness_status") == "FRESH" for row in parsed)
+    stale = sum(row.get("freshness_status") in ("STALE", "NOT_CLOSED") for row in parsed)
+    valid_ages = [float(row["signal_age_seconds"]) for row in parsed
+                  if isinstance(row.get("signal_age_seconds"), (float,int))]
+    recent_ages = [float(row["signal_age_seconds"]) for row in parsed
+                   if row.get("freshness_status") == "FRESH"
+                   and isinstance(row.get("signal_age_seconds"), (float,int))]
+    slot_counts = Counter(int(t.minute % expected_interval_minutes) for t in instants)
+    statuses = Counter(str(row.get("result_status") or "UNKNOWN") for row in parsed)
+    candle_opens = [row.get("signal_candle_open_utc") for row in parsed
+                    if row.get("signal_candle_open_utc")]
+    gaps = [x for x in intervals if x > expected_interval_minutes * 1.5]
+    return {
+        "version": VERSION, "window_hours": int(hours),
+        "expected_interval_minutes": int(expected_interval_minutes),
+        "scans_examined": len(parsed), "truncated_to_safety_limit": bool(truncated),
+        "first_recorded_scan_at_utc": instants[0].isoformat() if instants else None,
+        "last_recorded_scan_at_utc": instants[-1].isoformat() if instants else None,
+        "avg_between_recorded_scans_minutes": round(sum(intervals)/len(intervals), 3) if intervals else None,
+        "median_between_recorded_scans_minutes": (round(float(__import__("statistics").median(intervals)),3)
+                                                 if intervals else None),
+        "long_intervals_gt_1_5x_target": len(gaps),
+        "longest_interval_minutes": max(intervals) if intervals else None,
+        "recorded_request_minute_modulo_interval": dict(sorted(slot_counts.items())),
+        "scan_status_counts": dict(statuses),
+        "fresh_logged_scans": fresh, "stale_or_not_closed_logged_scans": stale,
+        "fresh_fraction_of_all_logged_percent": round(100*fresh/len(parsed),1) if parsed else None,
+        "avg_fresh_signal_age_seconds": round(sum(recent_ages)/len(recent_ages),3) if recent_ages else None,
+        "avg_known_signal_age_seconds": round(sum(valid_ages)/len(valid_ages),3) if valid_ages else None,
+        "unique_m1_candle_opens_observed": len(set(candle_opens)),
+        "scans_with_m1_candle_open": len(candle_opens),
+        "nominal_m1_slots_per_interval": int(expected_interval_minutes),
+        "nominal_single_scan_fraction_of_m1_slots": round(1/expected_interval_minutes,4),
+        "verified_missed_trade_signals_between_scans": None,
+        "actual_cron_execution_vs_manual_invocation": "UNOBSERVABLE_FROM_SCAN_LOG",
+        "note": "Intervals include market closures, disabled schedule hours, Render downtime and manual scans; long gaps are NOT proof of cron failures. Missing signals between scans cannot be measured from the scan log. Slot counts are based on completed request timestamps, not the cron trigger time.",
+        "twelvedata_credits_for_report": 0,
+    }
+
+
+def _paper_query_schedule_summary(hours=24, expected_interval_minutes=10):
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    cap = 5000
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT scanned_at_utc, signal_candle_open_utc, result_status,
+                   signal_age_seconds, freshness_status
+            FROM paper_scan_runs WHERE scanned_at_utc >= ?
+            ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap+1)).fetchall()
+    return _paper_schedule_summary(rows[:cap], hours, expected_interval_minutes,
+                                   truncated=len(rows) > cap)
+
 def _paper_scan_diagnostic_payload(timing):
     """Keep the existing DB schema; append a versioned namespace to JSON."""
     payload = dict((timing or {}).get("candles") or {})
@@ -2362,6 +2668,8 @@ def _paper_scan_diagnostic_payload(timing):
         payload["_v2419_live_pipeline"] = timing["live_pipeline"]
     if (timing or {}).get("shadow_observation") is not None:
         payload["_v2421_shadow"] = timing["shadow_observation"]
+    if (timing or {}).get("combo_shadow_observation") is not None:
+        payload[V2424_COMBO_NAMESPACE] = timing["combo_shadow_observation"]
     return payload
 
 
@@ -2629,6 +2937,18 @@ def _get_signal_core(req: SignalRequest, *, shadow_capture=False):
         # Never copy the OHLC history to the persistent JSON or public API:
         # it is used only to settle older eligible shadow candidates, as a
         # clearly labelled candle-close reference (not a broker fill).
+        try:
+            response["_paper_combo_shadow_observation"] = _shadow_combo_observation(
+                result, market_data, freshness, observed_at_utc,
+                raw_signal, candle_time, price,
+            )
+        except Exception:
+            logger.exception("Optional 2.4.24 combo shadow failed; baseline unchanged")
+            response["_paper_combo_shadow_observation"] = {
+                "schema": V2424_COMBO_SCHEMA, "variant": "m5_ema_plus_m1_three",
+                "status": "SHADOW_ERROR", "candidate": False,
+                "no_actual_entry_or_broker_execution": True,
+            }
         response["_paper_shadow_closed_m1"] = {
             pd.Timestamp(idx).isoformat(): float(value)
             for idx, value in market_data["1min"]["close"].items()
@@ -5222,6 +5542,12 @@ def api_health():
         "research_endpoint": "/api/backtest/research/m1-m15",
         "m1_m15_research_live_and_paper_unchanged": True,
         "m5_shadow_stage_basis_clarified_v2423": True,
+        "m5_m1_combo_forward_shadow_v2424": True,
+        "m5_m1_combo_additional_td_credits": 0,
+        "m5_m1_combo_storage_namespace": V2424_COMBO_NAMESPACE,
+        "m5_m1_combo_report_endpoint": "/api/paper/shadow/combo",
+        "observed_scan_schedule_report_endpoint": "/api/paper/schedule",
+        "v2424_live_and_paper_signal_rules_unchanged": True,
     }
 
 
@@ -5540,6 +5866,10 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
             _paper_shadow_settle_pending(pair, timing["shadow_closed_m1"])
         except Exception:
             logger.exception("Optional M5 shadow reference settlement failed")
+        try:
+            _paper_combo_settle_pending(pair, timing["shadow_closed_m1"])
+        except Exception:
+            logger.exception("Optional M5+M1 combo shadow reference settlement failed")
     return {
         **result,
         "scan_logged": True,
@@ -5549,6 +5879,8 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
         "max_signal_age_seconds": PAPER_MAX_SIGNAL_AGE_SECONDS,
         **({"shadow_observation": timing["shadow_observation"]}
            if timing.get("shadow_observation") is not None else {}),
+        **({"combo_shadow_observation": timing["combo_shadow_observation"]}
+           if timing.get("combo_shadow_observation") is not None else {}),
     }
 
 
@@ -5582,6 +5914,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["decision_audit"] = candles.get("_v2419_decision_audit")
             item["live_pipeline"] = candles.get("_v2419_live_pipeline")
             item["shadow_observation"] = candles.get("_v2421_shadow")
+            item["combo_shadow_observation_v2424"] = candles.get(V2424_COMBO_NAMESPACE)
             item["shadow_blockers_v2422"] = (
                 (candles.get("_v2421_shadow") or {}).get("blocker_audit_v2422")
                 if isinstance(candles.get("_v2421_shadow"), dict) else None
@@ -5592,6 +5925,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["decision_audit"] = None
             item["live_pipeline"] = None
             item["shadow_observation"] = None
+            item["combo_shadow_observation_v2424"] = None
             item["shadow_blockers_v2422"] = None
         runs.append(item)
     return {
@@ -5653,6 +5987,29 @@ def paper_shadow_blockers(hours: int = Query(default=24, ge=1, le=168)):
     })
 
 
+
+@app.get("/api/paper/shadow/combo", dependencies=[Depends(_paper_auth)])
+def paper_shadow_combo(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only forward M5+M1 study. No trades and no Twelve Data calls."""
+    return make_json_safe({
+        "version": VERSION, "mode": "DEMO_ONLY",
+        "statistics": _paper_query_combo_summary(hours=hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
+@app.get("/api/paper/schedule", dependencies=[Depends(_paper_auth)])
+def paper_schedule(hours: int = Query(default=24, ge=1, le=168),
+                   expected_interval_minutes: int = Query(default=10, ge=1, le=60)):
+    """Observed scan timestamps only. Does NOT invent missed M1 trades."""
+    return make_json_safe({
+        "version": VERSION, "mode": "DEMO_ONLY",
+        "statistics": _paper_query_schedule_summary(hours=hours,
+            expected_interval_minutes=expected_interval_minutes),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
 @app.get("/api/paper/health", dependencies=[Depends(_paper_auth)])
 def paper_health():
     _paper_initialize()
@@ -5698,6 +6055,7 @@ def paper_scan(req: PaperScanRequest):
         raise
     # These private fields do not exist in the public /api/signal response.
     shadow_observation = signal_data.pop("_paper_shadow_observation", None)
+    combo_shadow_observation = signal_data.pop("_paper_combo_shadow_observation", None)
     shadow_closed_m1 = signal_data.pop("_paper_shadow_closed_m1", None)
     timing = dict(signal_data["freshness"])
     # Capture raw decision even if paper execution later marks M1 stale.
@@ -5717,6 +6075,9 @@ def paper_scan(req: PaperScanRequest):
     timing["shadow_closed_m1"] = shadow_closed_m1
     timing["shadow_observation"] = _shadow_finalize_observation(
         shadow_observation, timing, timeframe,
+    )
+    timing["combo_shadow_observation"] = _shadow_combo_finalize(
+        combo_shadow_observation, timing, timeframe,
     )
 
     # This also applies to WAIT scans; otherwise the monitor hides stale data.
