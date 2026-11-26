@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.24"
+VERSION = "2.4.25"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -2593,6 +2593,213 @@ def _paper_query_combo_summary(hours=24):
     return _paper_combo_summary(rows[:cap], hours, truncated=len(rows) > cap)
 
 
+
+# ==================================================
+# v2.4.25 — FIVE-MINUTE EXPIRY FORWARD SHADOW (NO EXECUTION)
+# ==================================================
+# Keep 2.4.24 1-minute research intact; versioned independent JSON namespace.
+V2425_EXPIRY5_NAMESPACE = "_v2425_expiry5_shadow"
+V2425_EXPIRY5_SCHEMA = "v2.4.25_reference_close_5min_v1"
+V2425_EXPIRY5_MINUTES = 5
+
+
+def _shadow_expiry5_observation(combo_observation, timing):
+    """Measure 5min hypothetical close-to-close for baseline and M5+M1 combo.
+
+    The entry reference is the M1 close BEFORE actual scan receipt; thus
+    a WIN here is NOT a 5min broker-expiry WIN from an executable entry.
+    """
+    combo = combo_observation or {}
+    if combo.get("status") != "OBSERVED" or combo.get("schema") != V2424_COMBO_SCHEMA:
+        return {
+            "schema": V2425_EXPIRY5_SCHEMA, "status": "SOURCE_UNAVAILABLE",
+            "no_actual_entry_or_broker_execution": True,
+        }
+    available_at = pd.Timestamp(combo["reference_entry_at_utc"])
+    age = timing.get("signal_age_seconds")
+    fresh = bool(
+        combo.get("eligible_freshness_initial")
+        and timing.get("status") == "FRESH"
+        and isinstance(age, (int, float))
+        and 0 <= float(age) <= PAPER_MAX_SIGNAL_AGE_SECONDS
+    )
+    baseline = str(combo.get("baseline_raw_signal") or "WAIT")
+    alternative = str(combo.get("combo_raw_signal") or "WAIT")
+    candidates = {"baseline": baseline, "m5_m1_combo": alternative}
+    outcome_states = {}
+    for key, direction in candidates.items():
+        outcome_states[key] = {
+            "direction": direction,
+            "reference_outcome_status": (
+                "PENDING_REFERENCE_CLOSE" if fresh and direction in ("CALL", "PUT")
+                else "REJECTED_STALE" if not fresh and direction in ("CALL", "PUT")
+                else "NO_CANDIDATE"
+            ),
+            "reference_outcome": None,
+        }
+    return make_json_safe({
+        "schema": V2425_EXPIRY5_SCHEMA,
+        "status": "OBSERVED",
+        "reference_expiry_minutes": V2425_EXPIRY5_MINUTES,
+        "signal_candle_open_utc": combo.get("signal_candle_open_utc"),
+        "reference_entry_at_utc": available_at.isoformat(),
+        "reference_expiry_at_utc": (available_at + pd.Timedelta(minutes=5)).isoformat(),
+        "reference_entry_close": float(combo["reference_entry_close"]),
+        "observed_at_utc": timing.get("observed_at_utc"),
+        "observed_age_seconds": age,
+        "freshness_at_scan_v2425": "FRESH" if fresh else "STALE_OR_NOT_CLOSED",
+        "m5_fallback_applied": bool(combo.get("m5_fallback_applied")),
+        "m1_three_applied": bool(combo.get("m1_three_applied")),
+        "incremental_candidate_vs_baseline": fresh and alternative in ("CALL", "PUT") and alternative != baseline,
+        "variants": outcome_states,
+        "entry_is_old_candle_close_not_broker_fill": True,
+        "no_actual_entry_or_broker_execution": True,
+        "additional_twelvedata_credits": 0,
+    })
+
+
+def _paper_expiry5_settle_pending(pair, closed_m1):
+    """Settle only when the exact M1 bar ending at five-minute target exists.
+
+    Works solely with ALREADY-downloaded closed M1 candles; no interpolation,
+    no retrospective trade creation. One stored scan may hold both variants.
+    """
+    import json
+    if not closed_m1:
+        return 0
+    closes = {_paper_iso(key): float(close) for key, close in closed_m1.items()}
+    latest_open = max(pd.Timestamp(key) for key in closes)
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=8))
+    settled = 0
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT id, last_candles_json FROM paper_scan_runs
+            WHERE pair=? AND scanned_at_utc>=? AND last_candles_json LIKE ?
+            ORDER BY scanned_at_utc DESC LIMIT 300
+        """, (pair, cutoff, '%"_v2425_expiry5_shadow"%')).fetchall()
+        for row in rows:
+            payload = _paper_parse_diagnostic_payload(row["last_candles_json"])
+            record = payload.get(V2425_EXPIRY5_NAMESPACE)
+            if not isinstance(record, dict) or record.get("schema") != V2425_EXPIRY5_SCHEMA:
+                continue
+            states = record.get("variants") or {}
+            if not any(isinstance(v, dict) and v.get("reference_outcome_status") == "PENDING_REFERENCE_CLOSE"
+                       for v in states.values()):
+                continue
+            expiry = pd.Timestamp(record["reference_expiry_at_utc"])
+            required_open = expiry - TIMEFRAMES["1min"]
+            if required_open > latest_open:
+                continue
+            exit_close = closes.get(_paper_iso(required_open))
+            if exit_close is None:
+                continue
+            changed = False
+            for v in states.values():
+                if (not isinstance(v, dict) or
+                        v.get("reference_outcome_status") != "PENDING_REFERENCE_CLOSE"):
+                    continue
+                if v.get("direction") not in ("CALL", "PUT"):
+                    continue
+                v["reference_outcome"] = _expiry_outcome(
+                    v["direction"], float(record["reference_entry_close"]), exit_close)
+                v["reference_outcome_status"] = "SETTLED_CANDLE_CLOSE_PROXY"
+                changed = True
+                settled += 1
+            if changed:
+                record["reference_exit_close"] = exit_close
+                record["reference_settled_at_utc"] = _paper_iso(_paper_now())
+                payload[V2425_EXPIRY5_NAMESPACE] = record
+                _paper_exec(conn, "UPDATE paper_scan_runs SET last_candles_json=? WHERE id=?",
+                            (json.dumps(make_json_safe(payload), ensure_ascii=False), row["id"]))
+    return settled
+
+
+def _paper_expiry5_summary(rows, hours, truncated=False):
+    from collections import Counter
+    counts, outcomes, directions = Counter(), {
+        "baseline": Counter(), "m5_m1_combo": Counter()}, {
+        "baseline": Counter(), "m5_m1_combo": Counter()}
+    unique = {"baseline": set(), "m5_m1_combo": set()}
+    ages = []
+    for row in rows:
+        obs = _paper_parse_diagnostic_payload(row["last_candles_json"]).get(V2425_EXPIRY5_NAMESPACE)
+        if not isinstance(obs, dict) or obs.get("schema") != V2425_EXPIRY5_SCHEMA:
+            continue
+        counts["observations"] += 1
+        if obs.get("status") != "OBSERVED":
+            counts["errors_or_mismatches"] += 1
+            continue
+        fresh = obs.get("freshness_at_scan_v2425") == "FRESH"
+        counts["fresh_observations" if fresh else "stale_or_not_closed"] += 1
+        if fresh:
+            if obs.get("m5_fallback_applied"):
+                counts["m5_fallback_applied_fresh"] += 1
+            if obs.get("m1_three_applied"):
+                counts["m1_three_applied_fresh"] += 1
+            if obs.get("incremental_candidate_vs_baseline"):
+                counts["incremental_combo_candidates_fresh"] += 1
+            age = obs.get("observed_age_seconds")
+            if isinstance(age, (int, float)):
+                ages.append(age)
+        for variant in ("baseline", "m5_m1_combo"):
+            state = (obs.get("variants") or {}).get(variant) or {}
+            direction = state.get("direction") or "WAIT"
+            if fresh:
+                directions[variant][direction] += 1
+            if not fresh or direction not in ("CALL", "PUT"):
+                continue
+            counts[f"{variant}_fresh_candidates"] += 1
+            unique[variant].add((obs.get("signal_candle_open_utc"), direction))
+            status = state.get("reference_outcome_status")
+            if status == "PENDING_REFERENCE_CLOSE":
+                counts[f"{variant}_pending"] += 1
+            elif status == "SETTLED_CANDLE_CLOSE_PROXY":
+                counts[f"{variant}_settled"] += 1
+                outcomes[variant][str(state.get("reference_outcome") or "UNKNOWN")] += 1
+    return {
+        "version": VERSION,
+        "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "schema": V2425_EXPIRY5_SCHEMA,
+        "window_hours": int(hours),
+        "scans_examined": len(rows),
+        "truncated_to_safety_limit": bool(truncated),
+        "reference_expiry_minutes": 5,
+        "observations_with_v2425": counts["observations"],
+        "errors_or_mismatches": counts["errors_or_mismatches"],
+        "fresh_observations": counts["fresh_observations"],
+        "stale_or_not_closed": counts["stale_or_not_closed"],
+        "m5_fallback_applied_fresh": counts["m5_fallback_applied_fresh"],
+        "m1_three_applied_fresh": counts["m1_three_applied_fresh"],
+        "incremental_combo_candidates_fresh": counts["incremental_combo_candidates_fresh"],
+        "avg_fresh_scan_age_seconds": round(sum(ages) / len(ages), 3) if ages else None,
+        "variants": {
+            name: {
+                "raw_fresh_signals": dict(directions[name]),
+                "fresh_candidates": counts[f"{name}_fresh_candidates"],
+                "unique_fresh_candidate_candles": len(unique[name]),
+                "pending_reference_close": counts[f"{name}_pending"],
+                "settled_reference_close": counts[f"{name}_settled"],
+                "candle_close_proxy_outcomes_not_broker": dict(outcomes[name]),
+            } for name in ("baseline", "m5_m1_combo")
+        },
+        "api_credits_spent_by_shadow": 0,
+        "actual_broker_entries": 0,
+        "note": "5min is measured from the previous closed M1 reference, NOT from scan receipt or broker fill. Stale observations never settle; missed exact close remains pending. No profits implied.",
+    }
+
+
+def _paper_query_expiry5_summary(hours=24):
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    cap = 5000
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT last_candles_json FROM paper_scan_runs
+            WHERE scanned_at_utc>=? ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return _paper_expiry5_summary(rows[:cap], hours, truncated=len(rows) > cap)
+
+
 def _paper_schedule_summary(rows, hours, expected_interval_minutes=10, truncated=False):
     """Measure RECORDED authenticated scan cadence, not external cron promises.
 
@@ -2670,6 +2877,8 @@ def _paper_scan_diagnostic_payload(timing):
         payload["_v2421_shadow"] = timing["shadow_observation"]
     if (timing or {}).get("combo_shadow_observation") is not None:
         payload[V2424_COMBO_NAMESPACE] = timing["combo_shadow_observation"]
+    if (timing or {}).get("expiry5_shadow_observation") is not None:
+        payload[V2425_EXPIRY5_NAMESPACE] = timing["expiry5_shadow_observation"]
     return payload
 
 
@@ -4993,19 +5202,21 @@ def _research_new_counter():
     }
 
 
-def _research_settlement(events, m1, pair, cron_offset, cooldown):
-    """Settle to exact 1-minute candle close, with fixed adverse entry stress.
+def _research_settlement(events, m1, pair, cron_offset, cooldown, expiry_minutes=1):
+    """Settle to the EXACT closed M1 candle at the chosen expiry in minutes.
 
     A 0.2-pip adverse price offset is NOT an estimate of 20-second latency;
     there are no sub-minute prices in the input data.
     """
+    if expiry_minutes not in (1, 3, 5, 10):
+        raise ValueError("Unsupported research expiry")
     pip_size = _pip_size_for_pair(pair)
     outcomes = {str(pips): {"wins": 0, "losses": 0, "draws": 0} for pips in RESEARCH_ADVERSE_ENTRY_PIPS}
     samples = []
     resolved = 0
     unresolved = 0
     for event in events:
-        expiry = event["entry_time"] + TIMEFRAMES["1min"]
+        expiry = event["entry_time"] + pd.Timedelta(minutes=expiry_minutes)
         exit_data = _m1_candle_at_expiry(m1, expiry)
         if exit_data is None:
             unresolved += 1
@@ -5480,6 +5691,174 @@ def backtest_m1_m15_research(req: BacktestResearchRequest):
         _TD_LIVE_SCAN_LOCK.release()
 
 
+
+# ==================================================
+# v2.4.25 — 3 / 5 / 10-MINUTE EXPIRY RESEARCH, PRIMARY 5 MINUTES
+# ==================================================
+# Manual endpoint only: 4 history calls, one shared snapshot, no database writes.
+# Existing 1-minute research endpoints are intentionally unchanged.
+V2425_RESEARCH_VARIANTS = (
+    "baseline_2424", "m5_ema_control", "m5_ema_plus_m1_three",
+)
+V2425_RESEARCH_EXPIRIES_MINUTES = (3, 5, 10)
+
+
+class ExpiryFiveResearchRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: str = Field(default="regular_forex")
+    cron_utc_minute_offset: int = Field(default=7, ge=0, le=9)
+    cooldown_minutes: int = Field(default=5, ge=0, le=30)
+
+
+def run_expiry_five_research(pair, candle_count=2000, market_mode="regular_forex",
+                             cron_offset=7, cooldown=5, history_override=None):
+    """Paired 3/5/10-minute outcomes, exactly one set of research signals.
+
+    Does not alter live analysis or create paper/real trades; reference entry
+    is the prior CLOSED M1 candle, NOT the later actual receipt/broker price.
+    """
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    if market_mode not in ("regular_forex", "all_data"):
+        raise HTTPException(status_code=400, detail="Invalid market_mode")
+    if not 1000 <= int(candle_count) <= BACKTEST_CANDLE_LIMIT:
+        raise HTTPException(status_code=400, detail="candles must be 1000..5000")
+    if not (0 <= cron_offset <= 9 and 0 <= cooldown <= 30):
+        raise HTTPException(status_code=400, detail="Invalid cron offset or cooldown")
+
+    raw = history_override if history_override is not None else {
+        tf: get_market_data(pair, tf, outputsize=candle_count)
+        for tf in ANALYSIS_TIMEFRAMES
+    }
+    history = {
+        tf: (_regular_forex_filter(raw[tf], tf) if market_mode == "regular_forex"
+             else raw[tf].copy()) for tf in ANALYSIS_TIMEFRAMES
+    }
+    if any(history[tf].empty for tf in ANALYSIS_TIMEFRAMES):
+        raise HTTPException(status_code=422, detail="Missing session candle history")
+    m1 = history["1min"]
+    if len(m1) < 1000:
+        raise HTTPException(status_code=502, detail="At least 1000 M1 candles required")
+    counters = {variant: _research_new_counter() for variant in V2425_RESEARCH_VARIANTS}
+    evaluated = skipped = future_violations = 0
+    for i in range(len(m1)):
+        bar_open = m1.index[i]
+        evaluation_time = bar_open + TIMEFRAMES["1min"]
+        windows = {
+            tf: _closed_candle_slice(history[tf], tf, evaluation_time, max_rows=CANDLE_LIMIT)
+            for tf in ANALYSIS_TIMEFRAMES
+        }
+        if any(len(windows[tf]) < 60 for tf in ANALYSIS_TIMEFRAMES):
+            skipped += 1
+            continue
+        if (windows["1min"].index[-1] != bar_open or any(
+                windows[tf].index[-1] + TIMEFRAMES[tf] > evaluation_time
+                for tf in ANALYSIS_TIMEFRAMES)):
+            future_violations += 1
+            raise HTTPException(status_code=502, detail="RESEARCH_LOOKAHEAD_BLOCKED")
+        evaluated += 1
+        base = analyze_multi_timeframe(windows, include_m5_diagnostics=False)
+        base_parts = base["analysis"]
+        base_signal, base_score = _research_decision(base_parts)
+        if (base_signal != base["signal"] or base_score != {
+                "CALL": base["score"]["CALL"], "PUT": base["score"]["PUT"]}):
+            raise HTTPException(status_code=502, detail="RESEARCH_BASELINE_MISMATCH")
+        for variant, counter in counters.items():
+            parts = base_parts if variant == "baseline_2424" else _m1_m15_research_parts(
+                base_parts, windows, variant)
+            if parts["H1"] != base_parts["H1"] or parts["M15"] != base_parts["M15"]:
+                raise HTTPException(status_code=502, detail="RESEARCH_H1_M15_INTEGRITY_VIOLATION")
+            direction, scores = _research_decision(parts)
+            if direction != base["signal"]:
+                counter["raw_changed_vs_baseline"] += 1
+            counter["stage_counts"][_classify_evaluation_stage({
+                "analysis": parts, "signal": direction})] += 1
+            if direction in ("CALL", "PUT"):
+                counter["signals_generated"] += 1
+                counter["signals_by_direction"][direction] += 1
+                counter["events"].append({
+                    "entry_time": evaluation_time,
+                    "entry_price": float(m1.iloc[i]["close"]),
+                    "signal": direction, "scores": scores,
+                })
+
+    base_events = counters["baseline_2424"]["events"]
+    m5_events = counters["m5_ema_control"]["events"]
+    results = {}
+    for variant, counter in counters.items():
+        events = counter["events"]
+        increments_base = _research_event_difference(events, base_events)
+        increments_m5 = _research_event_difference(events, m5_events)
+        expiry_outcomes = {
+            f"{minutes}min": _research_settlement(
+                events, m1, pair, cron_offset, cooldown, expiry_minutes=minutes)
+            for minutes in V2425_RESEARCH_EXPIRIES_MINUTES
+        }
+        results[variant] = {
+            "components_changed": list({
+                "baseline_2424": (),
+                "m5_ema_control": ("M5_EMA",),
+                "m5_ema_plus_m1_three": ("M5_EMA", "M1_3"),
+            }[variant]),
+            "signals_generated": counter["signals_generated"],
+            "signals_by_direction": counter["signals_by_direction"],
+            "changed_final_decisions_vs_baseline": counter["raw_changed_vs_baseline"],
+            "incremental_signal_events_vs_baseline": len(increments_base),
+            "incremental_signal_events_vs_m5_control": len(increments_m5),
+            "stage_counts": counter["stage_counts"],
+            "expiry_comparison": expiry_outcomes,
+            "incremental_vs_baseline_5min": _research_settlement(
+                increments_base, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "incremental_vs_m5_control_5min": _research_settlement(
+                increments_m5, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+        }
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "pair": pair, "market_mode": market_mode,
+        "primary_expiry_minutes": 5,
+        "comparison_expiry_minutes": [3, 5, 10],
+        "requested_m1_candles": int(candle_count),
+        "available_candles": {tf: len(history[tf]) for tf in ANALYSIS_TIMEFRAMES},
+        "evaluated_points": evaluated,
+        "skipped_points_insufficient_history": skipped,
+        "future_candle_violations": future_violations,
+        "one_shared_history_and_same_entry_events_per_expiry": True,
+        "historical_samples_are_not_independent": True,
+        "current_live_and_paper_signal_logic_unchanged": True,
+        "minimum_score_unchanged": MIN_SCORE,
+        "variants": results,
+        "comparison_caveats": {
+            "reference_entry": "LAST_CLOSED_M1_CANDLE_PRICE_NOT_ACTUAL_SCAN_OR_BROKER_FILL",
+            "reference_exit": "EXACT_M1_CLOSE_AT_3_5_OR_10_MIN_AFTER_REFERENCE_ENTRY",
+            "adverse_price_pips": "SENSITIVITY_STRESS_NOT_MEASURED_20_SECOND_DELAY",
+            "actual_5min_broker_entry_to_expiry": "UNOBSERVABLE_WITH_ONLY_M1_OHLC",
+            "cron_alignment": "HISTORICAL_MINUTE_SLOT_PROXY_NOT_CONFIRMED_CANDIDATE",
+            "daily_api_cost": "MANUAL_ROUTE_FOUR_HISTORY_CALLS_NOT_FREE",
+            "no_autotrading_or_provider_calls_in_cron": True,
+        },
+    })
+
+
+def backtest_expiry_five_research(req: ExpiryFiveResearchRequest):
+    """Authenticated, manually triggered; no automatic extra TD requests."""
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "Live scan or another research run is in progress",
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        return run_expiry_five_research(
+            pair=req.pair.strip().upper(), candle_count=req.candles,
+            market_mode=req.market_mode,
+            cron_offset=req.cron_utc_minute_offset,
+            cooldown=req.cooldown_minutes,
+        )
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
 # ==================================================
 # HEALTH
 # ==================================================
@@ -5548,6 +5927,13 @@ def api_health():
         "m5_m1_combo_report_endpoint": "/api/paper/shadow/combo",
         "observed_scan_schedule_report_endpoint": "/api/paper/schedule",
         "v2424_live_and_paper_signal_rules_unchanged": True,
+        "v2425_primary_research_expiry_minutes": 5,
+        "v2425_research_compare_expiry_minutes": [3, 5, 10],
+        "v2425_research_endpoint": "/api/backtest/research/expiry5",
+        "v2425_shadow_reference_expiry_minutes": 5,
+        "v2425_shadow_report_endpoint": "/api/paper/shadow/expiry5",
+        "v2425_shadow_additional_td_credits": 0,
+        "v2425_live_and_paper_signal_rules_unchanged": True,
     }
 
 
@@ -5677,6 +6063,9 @@ def _paper_auth(x_paper_key: str | None = Header(default=None, alias="X-Paper-Ke
 # This dependency is attached after _paper_auth is defined, with no new secret.
 app.post("/api/backtest/research/m1-m15", dependencies=[Depends(_paper_auth)])(
     backtest_m1_m15_research
+)
+app.post("/api/backtest/research/expiry5", dependencies=[Depends(_paper_auth)])(
+    backtest_expiry_five_research
 )
 
 
@@ -5870,6 +6259,10 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
             _paper_combo_settle_pending(pair, timing["shadow_closed_m1"])
         except Exception:
             logger.exception("Optional M5+M1 combo shadow reference settlement failed")
+        try:
+            _paper_expiry5_settle_pending(pair, timing["shadow_closed_m1"])
+        except Exception:
+            logger.exception("Optional 5-minute shadow settlement failed")
     return {
         **result,
         "scan_logged": True,
@@ -5881,6 +6274,8 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
            if timing.get("shadow_observation") is not None else {}),
         **({"combo_shadow_observation": timing["combo_shadow_observation"]}
            if timing.get("combo_shadow_observation") is not None else {}),
+        **({"expiry5_shadow_observation": timing["expiry5_shadow_observation"]}
+           if timing.get("expiry5_shadow_observation") is not None else {}),
     }
 
 
@@ -5915,6 +6310,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["live_pipeline"] = candles.get("_v2419_live_pipeline")
             item["shadow_observation"] = candles.get("_v2421_shadow")
             item["combo_shadow_observation_v2424"] = candles.get(V2424_COMBO_NAMESPACE)
+            item["expiry5_shadow_observation_v2425"] = candles.get(V2425_EXPIRY5_NAMESPACE)
             item["shadow_blockers_v2422"] = (
                 (candles.get("_v2421_shadow") or {}).get("blocker_audit_v2422")
                 if isinstance(candles.get("_v2421_shadow"), dict) else None
@@ -5926,6 +6322,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["live_pipeline"] = None
             item["shadow_observation"] = None
             item["combo_shadow_observation_v2424"] = None
+            item["expiry5_shadow_observation_v2425"] = None
             item["shadow_blockers_v2422"] = None
         runs.append(item)
     return {
@@ -5994,6 +6391,16 @@ def paper_shadow_combo(hours: int = Query(default=24, ge=1, le=168)):
     return make_json_safe({
         "version": VERSION, "mode": "DEMO_ONLY",
         "statistics": _paper_query_combo_summary(hours=hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
+@app.get("/api/paper/shadow/expiry5", dependencies=[Depends(_paper_auth)])
+def paper_shadow_expiry5(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only 5-minute reference-close Shadow for baseline vs M5+M1."""
+    return make_json_safe({
+        "version": VERSION, "mode": "DEMO_ONLY",
+        "statistics": _paper_query_expiry5_summary(hours=hours),
         "twelvedata_budget": _td_quota_snapshot(),
     })
 
@@ -6079,6 +6486,15 @@ def paper_scan(req: PaperScanRequest):
     timing["combo_shadow_observation"] = _shadow_combo_finalize(
         combo_shadow_observation, timing, timeframe,
     )
+    try:
+        timing["expiry5_shadow_observation"] = _shadow_expiry5_observation(
+            combo_shadow_observation, timing)
+    except Exception:
+        logger.exception("Optional five-minute reference observation failed")
+        timing["expiry5_shadow_observation"] = {
+            "schema": V2425_EXPIRY5_SCHEMA,
+            "status": "SHADOW_ERROR", "no_actual_entry_or_broker_execution": True,
+        }
 
     # This also applies to WAIT scans; otherwise the monitor hides stale data.
     if age_seconds < 0 or age_seconds > PAPER_MAX_SIGNAL_AGE_SECONDS or timing["status"] != "FRESH":
