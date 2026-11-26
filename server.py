@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.22"
+VERSION = "2.4.23"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -2159,6 +2159,8 @@ def _paper_shadow_blocker_summary(rows, hours, truncated=False):
         Counter() for _ in range(5)
     )
     fallback_dir, score_changes, before_scores, after_scores = Counter(), [], [], []
+    primary_vs_fallback = Counter()
+    primary_basis_differences = 0
     observations = detailed = applied = applied_detailed = fresh = stale = legacy_applied = 0
     changed = fresh_candidates = 0
     for row in rows:
@@ -2191,6 +2193,18 @@ def _paper_shadow_blocker_summary(rows, hours, truncated=False):
         fallback_dir[str(audit.get("fallback_direction") or "UNKNOWN")] += 1
         primary[str(audit.get("primary_stage") or "UNKNOWN")] += 1
         reasons = list(audit.get("joint_blockers") or [])
+        # The original v2.4.22 primary stage compares M15/M5/M1 with H1.
+        # The joint blockers instead compare each timeframe with the M5 fallback.
+        # This is why a primary M15_OPPOSITE can coexist with no joint M15_OPPOSITE.
+        # Compute the first *same-reference* blocker without altering old records.
+        fallback_stage = next((f"{tf}_{gate}"
+                               for tf in ("H1", "M15", "M5", "M1")
+                               for gate in ("WAIT", "OPPOSITE", "UNKNOWN")
+                               if f"{tf}_{gate}" in reasons),
+                              "SCORE_BELOW_70" if "SCORE_BELOW_70" in reasons else "NO_BLOCKERS")
+        primary_vs_fallback[fallback_stage] += 1
+        if fallback_stage != audit.get("primary_stage"):
+            primary_basis_differences += 1
         for name in set(reasons):
             joint[str(name)] += 1
         combinations[" + ".join(reasons) if reasons else "NO_BLOCKERS"] += 1
@@ -2232,6 +2246,10 @@ def _paper_shadow_blocker_summary(rows, hours, truncated=False):
         "fresh_fallback_candidates": fresh_candidates,
         "fallback_directions_fresh_only": dict(fallback_dir),
         "primary_stages_fresh_only": dict(primary),
+        "primary_stages_reference": "Original sequential strategy funnel: M15/M5/M1 relative to H1 (v2.4.22 legacy semantics)",
+        "primary_stages_vs_fallback_fresh_only": dict(primary_vs_fallback),
+        "joint_blockers_reference": "Every timeframe compared directly with experimental M5 EMA fallback direction",
+        "different_stage_labels_due_to_reference_basis_fresh_only": primary_basis_differences,
         "joint_blockers_fresh_only": dict(joint),
         "joint_blocker_combinations_fresh_only": dict(combinations),
         "wait_timeframes_fresh_only": dict(wait_tf),
@@ -4892,6 +4910,256 @@ def backtest_strategy_research(req: BacktestResearchRequest):
 
 
 
+
+# ==================================================
+# v2.4.23 — ISOLATED M1 / M15 FACTORIAL RESEARCH
+# ==================================================
+# ONLY a manual backtest endpoint. None of these functions are called by
+# /api/signal or /api/paper/scan. Baseline calculations and cron are unchanged.
+
+M1_M15_RESEARCH_VARIANTS = (
+    "baseline_2422",
+    "m1_three_candle_only",
+    "m15_structure_safe_only",
+    "m15_structure_h1_aligned_only",
+    "m1_three_plus_m15_safe",
+    "m1_three_plus_m15_h1_aligned",
+    "m5_ema_control",
+    "m5_ema_plus_m1_three",
+    "m5_ema_plus_m15_safe",
+    "m5_ema_plus_m1_three_plus_m15_safe",
+)
+
+M1_M15_RESEARCH_COMPONENTS = {
+    "baseline_2422": (),
+    "m1_three_candle_only": ("M1_3",),
+    "m15_structure_safe_only": ("M15_SAFE",),
+    "m15_structure_h1_aligned_only": ("M15_H1",),
+    "m1_three_plus_m15_safe": ("M1_3", "M15_SAFE"),
+    "m1_three_plus_m15_h1_aligned": ("M1_3", "M15_H1"),
+    "m5_ema_control": ("M5_EMA",),
+    "m5_ema_plus_m1_three": ("M5_EMA", "M1_3"),
+    "m5_ema_plus_m15_safe": ("M5_EMA", "M15_SAFE"),
+    "m5_ema_plus_m1_three_plus_m15_safe": ("M5_EMA", "M1_3", "M15_SAFE"),
+}
+
+
+def _m1_m15_research_parts(baseline_analysis, windows, variant):
+    """Copy baseline; change only selected historical-study components.
+
+    The M15 safe fallback is deliberately stricter than v2.4.20's broad
+    exploratory fallback: NEVER resurrect an explicitly invalidated BOS/CHoCH.
+    """
+    if variant not in M1_M15_RESEARCH_COMPONENTS:
+        raise ValueError(f"Unknown research variant: {variant}")
+    parts = {tf: dict(baseline_analysis[tf]) for tf in ("H1", "M15", "M5", "M1")}
+    components = M1_M15_RESEARCH_COMPONENTS[variant]
+
+    if "M5_EMA" in components:
+        parts = _research_variant_parts(parts, {"5min": windows["5min"]},
+                                        "m5_ema_trend_fallback")
+    if "M1_3" in components:
+        parts = _research_variant_parts(parts, {"1min": windows["1min"]},
+                                        "m1_three_candle_breakout")
+    if ("M15_SAFE" in components or "M15_H1" in components):
+        item = parts["M15"]
+        if (item.get("signal") == "WAIT"
+                and item.get("diagnostic_reason_code") == "NO_RECENT_CONFIRMED_CROSS"):
+            structure = item.get("market_structure")
+            direction = {"BULLISH": "CALL", "BEARISH": "PUT"}.get(structure)
+            h1_agreement = (parts["H1"].get("signal") == direction)
+            if direction and ("M15_H1" not in components or h1_agreement):
+                item.update({
+                    "signal": direction, "score": 25,
+                    "research_only": True,
+                    "research_m15_reason": "CONFIRMED_SWING_STRUCTURE_WITHOUT_RECENT_CROSS",
+                })
+    return parts
+
+
+def _research_event_difference(events, reference_events):
+    """Paired evaluation-slot event difference; no independent-trade claims."""
+    keys = {(e["entry_time"], e["signal"]) for e in reference_events}
+    return [e for e in events if (e["entry_time"], e["signal"]) not in keys]
+
+
+def run_m1_m15_research(pair, candle_count=2000, market_mode="regular_forex",
+                        cron_offset=7, cooldown=5, history_override=None):
+    """Paired, no-lookahead comparison of M1/M15 variations on ONE history.
+
+    Does not call execution code, write to database, or mutate live strategy.
+    An optional injected history is used exclusively for offline unit tests.
+    """
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Неподдерживаемая валютная пара")
+    if market_mode not in ("regular_forex", "all_data"):
+        raise HTTPException(status_code=400, detail="Недопустимый market_mode")
+    if not (1000 <= int(candle_count) <= BACKTEST_CANDLE_LIMIT):
+        raise HTTPException(status_code=400, detail="candles должен быть от 1000 до 5000")
+    if not (0 <= cron_offset <= 9 and 0 <= cooldown <= 30):
+        raise HTTPException(status_code=400, detail="Недопустимые параметры расписания")
+
+    raw_history = history_override if history_override is not None else {
+        tf: get_market_data(pair, tf, outputsize=candle_count)
+        for tf in ANALYSIS_TIMEFRAMES
+    }
+    history = {
+        tf: (_regular_forex_filter(raw_history[tf], tf)
+             if market_mode == "regular_forex" else raw_history[tf].copy())
+        for tf in ANALYSIS_TIMEFRAMES
+    }
+    if any(len(history[tf]) == 0 for tf in ANALYSIS_TIMEFRAMES):
+        raise HTTPException(status_code=422, detail="Нет свечей в выбранной сессии")
+    m1 = history["1min"]
+    if len(m1) < 1000:
+        raise HTTPException(status_code=502, detail="Для исследования требуется не менее 1000 M1 свечей")
+
+    counters = {variant: _research_new_counter() for variant in M1_M15_RESEARCH_VARIANTS}
+    changed_tf = {v: {"M1": 0, "M15": 0, "M5": 0} for v in M1_M15_RESEARCH_VARIANTS}
+    evaluated = skipped = temporal_violations = 0
+    for i in range(len(m1)):
+        m1_open = m1.index[i]
+        evaluation_time = m1_open + TIMEFRAMES["1min"]
+        windows = {
+            tf: _closed_candle_slice(history[tf], tf, evaluation_time, max_rows=CANDLE_LIMIT)
+            for tf in ANALYSIS_TIMEFRAMES
+        }
+        if any(len(windows[tf]) < 60 for tf in ANALYSIS_TIMEFRAMES):
+            skipped += 1
+            continue
+        if (windows["1min"].index[-1] != m1_open or any(
+            windows[tf].index[-1] + TIMEFRAMES[tf] > evaluation_time
+            for tf in ANALYSIS_TIMEFRAMES
+        )):
+            temporal_violations += 1
+            raise HTTPException(status_code=502, detail="BACKTEST_LOOKAHEAD_BLOCKED")
+        evaluated += 1
+        base = analyze_multi_timeframe(windows, include_m5_diagnostics=False)
+        base_parts = base["analysis"]
+        reconstructed, baseline_score = _research_decision(base_parts)
+        if reconstructed != base["signal"] or baseline_score != {
+            "CALL": base["score"]["CALL"], "PUT": base["score"]["PUT"]
+        }:
+            raise HTTPException(status_code=502, detail="RESEARCH_BASELINE_MISMATCH")
+
+        for variant, entry in counters.items():
+            parts = (base_parts if variant == "baseline_2422"
+                     else _m1_m15_research_parts(base_parts, windows, variant))
+            for tf in ("M1", "M15", "M5"):
+                if parts[tf]["signal"] != base_parts[tf]["signal"]:
+                    changed_tf[variant][tf] += 1
+            # No candidate may modify H1 in this research.
+            if parts["H1"] != base_parts["H1"]:
+                raise HTTPException(status_code=502, detail="RESEARCH_H1_INTEGRITY_VIOLATION")
+            signal, scores = _research_decision(parts)
+            if signal != base["signal"]:
+                entry["raw_changed_vs_baseline"] += 1
+            entry["stage_counts"][_classify_evaluation_stage({
+                "analysis": parts, "signal": signal,
+            })] += 1
+            if signal in ("CALL", "PUT"):
+                entry["signals_generated"] += 1
+                entry["signals_by_direction"][signal] += 1
+                entry["events"].append({
+                    "entry_time": evaluation_time,
+                    "entry_price": float(m1.iloc[i]["close"]),
+                    "signal": signal,
+                    "scores": scores,
+                })
+
+    baseline_events = counters["baseline_2422"]["events"]
+    m5_control_events = counters["m5_ema_control"]["events"]
+    variant_results = {}
+    for variant, counter in counters.items():
+        events = counter["events"]
+        new_vs_baseline = _research_event_difference(events, baseline_events)
+        new_vs_m5 = _research_event_difference(events, m5_control_events)
+        lost_vs_baseline = _research_event_difference(baseline_events, events)
+        # Settlement is a historical candle-close proxy, NOT broker fill.
+        settlement = _research_settlement(events, m1, pair, cron_offset, cooldown)
+        incremental_baseline = _research_settlement(new_vs_baseline, m1, pair, cron_offset, cooldown)
+        incremental_m5 = _research_settlement(new_vs_m5, m1, pair, cron_offset, cooldown)
+        variant_results[variant] = {
+            "components_changed": list(M1_M15_RESEARCH_COMPONENTS[variant]),
+            "m1_rule": "THREE_PREVIOUS_CLOSED_BARS" if "M1_3" in M1_M15_RESEARCH_COMPONENTS[variant]
+                        else "FOUR_PREVIOUS_CLOSED_BARS",
+            "m15_rule": ("STRUCTURE_IF_NO_RECENT_CROSS_AND_H1_ALIGNED"
+                           if "M15_H1" in M1_M15_RESEARCH_COMPONENTS[variant]
+                           else "STRUCTURE_ONLY_IF_NO_RECENT_CROSS"
+                           if "M15_SAFE" in M1_M15_RESEARCH_COMPONENTS[variant]
+                           else "ORIGINAL_CONFIRMED_BOS_CHOCH"),
+            "evaluated_points": evaluated,
+            "signals_generated": counter["signals_generated"],
+            "signals_per_1000_evaluations": round(counter["signals_generated"] * 1000 / evaluated, 2) if evaluated else 0,
+            "signals_by_direction": counter["signals_by_direction"],
+            "changed_final_decisions_vs_baseline": counter["raw_changed_vs_baseline"],
+            "changed_timeframe_decisions_vs_baseline": changed_tf[variant],
+            "incremental_signal_events_vs_baseline": len(new_vs_baseline),
+            "lost_baseline_signal_events": len(lost_vs_baseline),
+            "incremental_signal_events_vs_m5_control": len(new_vs_m5),
+            "stage_counts": counter["stage_counts"],
+            "all_candidate_reference_settlement": settlement,
+            "incremental_vs_baseline_reference_settlement": incremental_baseline,
+            "incremental_vs_m5_reference_settlement": incremental_m5,
+        }
+
+    return {
+        "strategy_version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "pair": pair,
+        "market_mode": market_mode,
+        "expiry_timeframe": "1min",
+        "requested_m1_candles": int(candle_count),
+        "available_candles": {tf: int(len(history[tf])) for tf in ANALYSIS_TIMEFRAMES},
+        "evaluated_points": evaluated,
+        "skipped_points_insufficient_history": skipped,
+        "future_candle_violations": temporal_violations,
+        "baseline_consistency_checked_each_evaluation": True,
+        "single_history_shared_for_all_variants": True,
+        "historical_samples_are_not_independent": True,
+        "minimum_score_unchanged": MIN_SCORE,
+        "live_and_paper_scan_strategy_unchanged": True,
+        "m15_invalidated_event_never_reactivated_in_safe_variants": True,
+        "variants": variant_results,
+        "comparisons": {
+            "baseline": "baseline_2422",
+            "m5_control": "m5_ema_control",
+            "event_identity": "(entry_time_utc, signal_direction)",
+            "settlement": "previous M1 candle close to exact expiry closed M1 candle; non-executable proxy",
+        },
+        "warnings": [
+            "Исследовательские варианты не используются в /api/signal и /api/paper/scan.",
+            "У M15 fallback нет нового BOS/CHoCH: это только гипотеза по структуре подтвержденных swings.",
+            "Фильтр H1 не изменяется; комбинации M1/M15/M5 могут переобучаться на короткой истории.",
+            "Сигналы соседних M1 свечей не независимы; внутринедельная выборка не доказывает результативность.",
+            "M1 candle close — не цена реального входа спустя 10–30 секунд; 0.2/0.5/1.0 пипса — только стресс-тест.",
+            "10-минутное расписание cron отражается только как совпадение временных слотов, не реальная доступность провайдера.",
+            "Нет тиков, котировок брокера/OTC, спредов, фактической выплаты или подтверждения исполнения.",
+            "Ручной запуск делает четыре запроса исторических свечей Twelve Data, автоматический cron не меняется.",
+        ],
+    }
+
+
+def backtest_m1_m15_research(req: BacktestResearchRequest):
+    """Manually-triggered research only. Same limiter and lock as 2.4.20."""
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "A live scan or research run is already in progress; try again later.",
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        return make_json_safe(run_m1_m15_research(
+            pair=req.pair.strip().upper(),
+            candle_count=req.candles,
+            market_mode=req.market_mode,
+            cron_offset=req.cron_utc_minute_offset,
+            cooldown=req.cooldown_minutes,
+        ))
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
+
 # ==================================================
 # HEALTH
 # ==================================================
@@ -4950,6 +5218,10 @@ def api_health():
         "m5_shadow_joint_blocker_audit_v2422": True,
         "m5_shadow_joint_blocker_report_v2422": True,
         "m5_shadow_joint_blockers_no_extra_td_credits": True,
+        "m1_m15_factorial_research_v2423": True,
+        "research_endpoint": "/api/backtest/research/m1-m15",
+        "m1_m15_research_live_and_paper_unchanged": True,
+        "m5_shadow_stage_basis_clarified_v2423": True,
     }
 
 
@@ -5073,6 +5345,13 @@ def _paper_auth(x_paper_key: str | None = Header(default=None, alias="X-Paper-Ke
     if not hmac.compare_digest(PAPER_API_KEY, x_paper_key):
         raise HTTPException(status_code=403, detail="Invalid paper API key")
     return True
+
+
+# Manual research uses credits: require the existing private paper API key.
+# This dependency is attached after _paper_auth is defined, with no new secret.
+app.post("/api/backtest/research/m1-m15", dependencies=[Depends(_paper_auth)])(
+    backtest_m1_m15_research
+)
 
 
 def _paper_require_storage_config():
