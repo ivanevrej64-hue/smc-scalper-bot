@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.25"
+VERSION = "2.4.26"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -2866,6 +2866,111 @@ def _paper_query_schedule_summary(hours=24, expected_interval_minutes=10):
     return _paper_schedule_summary(rows[:cap], hours, expected_interval_minutes,
                                    truncated=len(rows) > cap)
 
+
+# ==================================================
+# v2.4.26 — POSTGRES/SQLITE SCAN LOG RATE-LIMIT AUDIT
+# ==================================================
+# Historical rows from v2.4.25 have a reason column already, so this report
+# includes legacy 429s. New rows additionally persist quota state in JSON.
+V2426_RATE_AUDIT_NAMESPACE = "_v2426_rate_limit_audit"
+V2426_RATE_REASONS = frozenset({
+    "LOCAL_MINUTE_BUDGET", "LOCAL_DAILY_BUDGET",
+    "UPSTREAM_MINUTE_QUOTA", "UPSTREAM_DAILY_QUOTA",
+})
+
+
+def _v2426_rate_audit_summary(rows, hours, truncated=False):
+    from collections import Counter
+    statuses, reasons, provenance, minute_slots = (Counter() for _ in range(4))
+    rejection_groups = Counter()
+    m1_retry_stop = Counter()
+    samples = []
+    for raw_row in rows:
+        row = dict(raw_row)
+        status = str(row.get("result_status") or "UNKNOWN")
+        statuses[status] += 1
+        if status not in ("API_RATE_LIMITED", "SCAN_BUSY"):
+            continue
+        payload = _paper_parse_diagnostic_payload(row.get("last_candles_json"))
+        audit = payload.get(V2426_RATE_AUDIT_NAMESPACE) or {}
+        if not isinstance(audit, dict):
+            audit = {}
+        raw_reason = str(audit.get("reason_code") or row.get("reason") or "").strip()
+        if status == "SCAN_BUSY":
+            reason = "SCAN_BUSY"
+            group = "overlapping_scan_lock_not_provider_quota"
+        elif raw_reason in V2426_RATE_REASONS:
+            reason = raw_reason
+            group = ("local_process_budget" if reason.startswith("LOCAL_")
+                     else "provider_429_detected")
+        else:
+            reason = "UNKNOWN_LEGACY_REASON" if not raw_reason else "OTHER_OR_UNCLASSIFIED"
+            group = "unclassified"
+        reasons[reason] += 1
+        rejection_groups[group] += 1
+        provenance["v2426_json" if audit else "legacy_reason_column"] += 1
+        at_str = row.get("scanned_at_utc")
+        try:
+            at = pd.Timestamp(at_str)
+            if at.tzinfo is None:
+                raise ValueError("No timezone")
+            at = at.tz_convert("UTC")
+            slot = str(at.minute % 10)
+        except (ValueError, TypeError):
+            at = None
+            slot = "UNKNOWN"
+        minute_slots[f"{status}:mod10={slot}"] += 1
+        m1 = payload.get("1min") or {}
+        m1_refresh = m1.get("m1_refresh") if isinstance(m1, dict) else None
+        if isinstance(m1_refresh, dict) and m1_refresh.get("stop_reason"):
+            m1_retry_stop[str(m1_refresh["stop_reason"])] += 1
+        if len(samples) < 20:
+            samples.append({
+                "recorded_at_utc": at.isoformat() if at is not None else str(at_str),
+                "status": status, "reason_code": reason,
+                "retry_after_seconds_at_rejection": audit.get("retry_after_seconds"),
+                "local_minute_used_at_rejection": audit.get("local_minute_used"),
+                "local_day_used_at_rejection": audit.get("local_day_used"),
+            })
+    denied = statuses["API_RATE_LIMITED"]
+    return {
+        "window_hours": hours, "scans_examined": len(rows),
+        "truncated_to_safety_limit": bool(truncated),
+        "scan_status_counts": dict(statuses),
+        "api_rate_limited_scans": denied,
+        "scan_busy_scans": statuses["SCAN_BUSY"],
+        "rate_limit_reason_counts": dict(reasons),
+        "cause_groups": dict(rejection_groups),
+        "diagnostic_source_counts": dict(provenance),
+        "rejection_request_minute_modulo_10": dict(minute_slots),
+        "m1_retry_stop_reasons_on_rejections": dict(m1_retry_stop),
+        "rate_limited_fraction_all_scans_percent": (
+            round(100 * denied / len(rows), 2) if rows else None),
+        "recent_rejections": samples,
+        "provider_calls_for_report": 0,
+        "interpretation": (
+            "LOCAL means the process-local quota refused a request, not an upstream 429. "
+            "UPSTREAM means Twelve Data returned a recognized 429. "
+            "SCAN_BUSY means an overlapping scan/research lock, not a provider quota. "
+            "Persisted timestamps are completed scan receipts, not external cron triggers. "
+            "Other workers/clients sharing the key are not visible. "
+            "Legacy rows have no historic quota snapshot; do not infer one from current budget."
+        ),
+    }
+
+
+def _paper_query_rate_audit(hours=24):
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    cap = 5000
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT scanned_at_utc, result_status, reason, last_candles_json
+            FROM paper_scan_runs WHERE scanned_at_utc >= ?
+            ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return _v2426_rate_audit_summary(rows[:cap], hours, truncated=len(rows) > cap)
+
 def _paper_scan_diagnostic_payload(timing):
     """Keep the existing DB schema; append a versioned namespace to JSON."""
     payload = dict((timing or {}).get("candles") or {})
@@ -2879,6 +2984,8 @@ def _paper_scan_diagnostic_payload(timing):
         payload[V2424_COMBO_NAMESPACE] = timing["combo_shadow_observation"]
     if (timing or {}).get("expiry5_shadow_observation") is not None:
         payload[V2425_EXPIRY5_NAMESPACE] = timing["expiry5_shadow_observation"]
+    if (timing or {}).get("rate_limit_audit") is not None:
+        payload[V2426_RATE_AUDIT_NAMESPACE] = timing["rate_limit_audit"]
     return payload
 
 
@@ -5859,6 +5966,214 @@ def backtest_expiry_five_research(req: ExpiryFiveResearchRequest):
     finally:
         _TD_LIVE_SCAN_LOCK.release()
 
+
+# ==================================================
+# v2.4.26 — M15 STRUCTURE RESEARCH ON 5-MINUTE EXPIRY
+# ==================================================
+# MANUAL research only. The original H1/M15/M5/M1 signal funnel remains
+# untouched, as do every automatic scan, forward paper trade and cron path.
+# The model uses the EXACT next-5-min CLOSED M1 bar, not broker quotations.
+
+V2426_M15_VARIANTS = {
+    "baseline_2425": "baseline_2422",
+    "m15_safe_only": "m15_structure_safe_only",
+    "m15_safe_h1_aligned_only": "m15_structure_h1_aligned_only",
+    "m5_ema_control": "m5_ema_control",
+    "m5_ema_plus_m1_three_control": "m5_ema_plus_m1_three",
+    "m5_ema_plus_m15_safe": "m5_ema_plus_m15_safe",
+    "m5_ema_plus_m1_three_plus_m15_safe": "m5_ema_plus_m1_three_plus_m15_safe",
+    "m1_three_plus_m15_safe_h1": "m1_three_plus_m15_h1_aligned",
+}
+
+
+class M15FiveResearchRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: str = Field(default="regular_forex")
+    cron_utc_minute_offset: int = Field(default=7, ge=0, le=9)
+    cooldown_minutes: int = Field(default=5, ge=0, le=30)
+
+
+def _v2426_cooldown_events(events, minutes):
+    """Keep at most one event per cooldown window, chronological per variant."""
+    out = []
+    previous = None
+    for event in sorted(events, key=lambda item: item["entry_time"]):
+        when = event["entry_time"]
+        if previous is None or when >= previous + pd.Timedelta(minutes=minutes):
+            out.append(event)
+            previous = when
+    return out
+
+
+def run_m15_five_research(pair, candle_count=2000, market_mode="regular_forex",
+                          cron_offset=7, cooldown=5, history_override=None):
+    """Fixed hypothesis comparison; 5min proxy, paired slots, no future candles.
+
+    history_override is ONLY for offline tests. No DB/paper writes here.
+    The early/late split is DESCRIPTIVE, not an independently tuned OOS test.
+    """
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported pair")
+    if market_mode not in ("regular_forex", "all_data"):
+        raise HTTPException(status_code=400, detail="Invalid market_mode")
+    if not 1000 <= int(candle_count) <= BACKTEST_CANDLE_LIMIT:
+        raise HTTPException(status_code=400, detail="candles must be 1000..5000")
+    if not 0 <= cron_offset <= 9 or not 0 <= cooldown <= 30:
+        raise HTTPException(status_code=400, detail="Invalid cron offset or cooldown")
+    if history_override is None:
+        raw = {tf: get_market_data(pair, tf, outputsize=candle_count)
+               for tf in ANALYSIS_TIMEFRAMES}
+    else:
+        raw = history_override
+    history = {
+        tf: (_regular_forex_filter(raw[tf], tf) if market_mode == "regular_forex"
+             else raw[tf].copy()) for tf in ANALYSIS_TIMEFRAMES
+    }
+    if any(history[tf].empty for tf in ANALYSIS_TIMEFRAMES):
+        raise HTTPException(status_code=422, detail="No history in requested session")
+    m1 = history["1min"]
+    if len(m1) < 1000:
+        raise HTTPException(status_code=422, detail="At least 1000 M1 candles required")
+    counters = {name: _research_new_counter() for name in V2426_M15_VARIANTS}
+    m15_change_counts = dict.fromkeys(V2426_M15_VARIANTS, 0)
+    m15_fallback_counts = dict.fromkeys(V2426_M15_VARIANTS, 0)
+    evaluated_times = []
+    skipped = 0
+    for i in range(len(m1)):
+        bar_open = m1.index[i]
+        at = bar_open + TIMEFRAMES["1min"]
+        windows = {tf: _closed_candle_slice(history[tf], tf, at,
+                                            max_rows=CANDLE_LIMIT)
+                   for tf in ANALYSIS_TIMEFRAMES}
+        if any(len(windows[tf]) < 60 for tf in ANALYSIS_TIMEFRAMES):
+            skipped += 1
+            continue
+        if windows["1min"].index[-1] != bar_open or any(
+                windows[tf].index[-1] + TIMEFRAMES[tf] > at
+                for tf in ANALYSIS_TIMEFRAMES):
+            raise HTTPException(status_code=502, detail="RESEARCH_LOOKAHEAD_BLOCKED")
+        evaluated_times.append(at)
+        base = analyze_multi_timeframe(windows, include_m5_diagnostics=False)
+        parts = base["analysis"]
+        checked, score = _research_decision(parts)
+        if checked != base["signal"] or score != {
+                "CALL": base["score"]["CALL"], "PUT": base["score"]["PUT"]}:
+            raise HTTPException(status_code=502, detail="RESEARCH_BASELINE_MISMATCH")
+        for name, source_name in V2426_M15_VARIANTS.items():
+            sample = (parts if name == "baseline_2425" else
+                      _m1_m15_research_parts(parts, windows, source_name))
+            if sample["H1"] != parts["H1"]:
+                raise HTTPException(status_code=502, detail="RESEARCH_H1_INTEGRITY_VIOLATION")
+            # An invalidated structure MUST never be resurrected as a signal.
+            if (parts["M15"].get("diagnostic_reason_code") == "BREAK_INVALIDATED_BY_CLOSE"
+                    and parts["M15"].get("signal") == "WAIT"
+                    and sample["M15"].get("signal") != "WAIT"):
+                raise HTTPException(status_code=502, detail="RESEARCH_INVALIDATED_M15_REUSED")
+            if sample["M15"]["signal"] != parts["M15"]["signal"]:
+                m15_change_counts[name] += 1
+                if sample["M15"].get("research_only"):
+                    m15_fallback_counts[name] += 1
+            direction, scores = _research_decision(sample)
+            counter = counters[name]
+            if direction != base["signal"]:
+                counter["raw_changed_vs_baseline"] += 1
+            counter["stage_counts"][_classify_evaluation_stage({
+                "analysis": sample, "signal": direction})] += 1
+            if direction in ("CALL", "PUT"):
+                counter["signals_generated"] += 1
+                counter["signals_by_direction"][direction] += 1
+                counter["events"].append({
+                    "entry_time": at, "entry_price": float(m1.iloc[i]["close"]),
+                    "signal": direction, "scores": scores,
+                })
+
+    split_index = int(len(evaluated_times) * 0.70)
+    late_start = (evaluated_times[split_index] if split_index < len(evaluated_times)
+                  else None)
+    baseline_events = counters["baseline_2425"]["events"]
+    m5_events = counters["m5_ema_control"]["events"]
+    combo_events = counters["m5_ema_plus_m1_three_control"]["events"]
+    variants = {}
+    for name, counter in counters.items():
+        events = counter["events"]
+        nonoverlap = _v2426_cooldown_events(events, cooldown)
+        on_cron_slots = [e for e in events if e["entry_time"].minute % 10 == cron_offset]
+        on_cron_spaced = _v2426_cooldown_events(on_cron_slots, cooldown)
+        incremental = _research_event_difference(events, baseline_events)
+        incremental_vs_m5 = _research_event_difference(events, m5_events)
+        incremental_vs_combo = _research_event_difference(events, combo_events)
+        early = [e for e in nonoverlap if late_start is None or e["entry_time"] < late_start]
+        late = [e for e in nonoverlap if late_start is not None and e["entry_time"] >= late_start]
+        variants[name] = {
+            "components_changed": list(M1_M15_RESEARCH_COMPONENTS[V2426_M15_VARIANTS[name]]),
+            "signals_generated": len(events),
+            "signals_by_direction": counter["signals_by_direction"],
+            "changed_final_decisions_vs_baseline": counter["raw_changed_vs_baseline"],
+            "m15_decisions_changed": m15_change_counts[name],
+            "m15_safe_fallbacks_applied": m15_fallback_counts[name],
+            "stage_counts": counter["stage_counts"],
+            "raw_5min_reference": _research_settlement(events, m1, pair, cron_offset,
+                                                         cooldown, expiry_minutes=5),
+            "cooldown_filtered_5min_reference": _research_settlement(
+                nonoverlap, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "incremental_vs_baseline_5min": _research_settlement(
+                incremental, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "incremental_vs_m5_5min": _research_settlement(
+                incremental_vs_m5, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "incremental_vs_m5_m1_combo_5min": _research_settlement(
+                incremental_vs_combo, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "on_cron_slot_proxy_5min": _research_settlement(
+                on_cron_spaced, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "early_70pct_evaluated_window_cooldown_reference": _research_settlement(
+                early, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "late_30pct_evaluated_window_cooldown_reference": _research_settlement(
+                late, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+        }
+    return make_json_safe({
+        "version": VERSION, "mode": "RESEARCH_ONLY_NO_EXECUTION", "pair": pair,
+        "market_mode": market_mode, "reference_expiry_minutes": 5,
+        "requested_m1_candles": int(candle_count),
+        "available_candles": {tf: len(history[tf]) for tf in ANALYSIS_TIMEFRAMES},
+        "evaluated_points": len(evaluated_times),
+        "skipped_insufficient_history": skipped,
+        "future_candle_violations": 0,
+        "baseline_logic_unchanged_and_checked_each_evaluation": True,
+        "h1_not_modified": True,
+        "invalidated_m15_breaks_never_reenabled": True,
+        "early_late_split_at_utc": late_start.isoformat() if late_start is not None else None,
+        "min_score": MIN_SCORE, "cooldown_minutes": cooldown,
+        "cron_utc_minute_offset": cron_offset,
+        "variants": variants,
+        "caveats": [
+            "Reference entry is previous CLOSED M1 price, NOT scan receipt or broker entry.",
+            "Reference exit is M1 close exactly 5 minutes after reference entry.",
+            "Payout models exclude broker spreads, slippage and OTC prices.",
+            "Adjacent M1 signals and early/late samples can overlap; these are not independent trades.",
+            "The fixed chronological early/late split is descriptive, not validated out-of-sample performance.",
+            "Cron-aligned historical slots are not verified live opportunities.",
+            "One manual run may fetch four Twelve Data histories; the existing cron is unchanged.",
+            "No real or paper trade execution; no database writes.",
+        ],
+    })
+
+
+def backtest_m15_five_research(req: M15FiveResearchRequest):
+    """Authenticated manual route; reuse existing TD lock and quota guard."""
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY", "message": "Another scan/research run is active"
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        return run_m15_five_research(
+            pair=req.pair.strip().upper(), candle_count=req.candles,
+            market_mode=req.market_mode, cron_offset=req.cron_utc_minute_offset,
+            cooldown=req.cooldown_minutes,
+        )
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
 # ==================================================
 # HEALTH
 # ==================================================
@@ -5934,6 +6249,11 @@ def api_health():
         "v2425_shadow_report_endpoint": "/api/paper/shadow/expiry5",
         "v2425_shadow_additional_td_credits": 0,
         "v2425_live_and_paper_signal_rules_unchanged": True,
+        "v2426_m15_expiry5_research_endpoint": "/api/backtest/research/m15-expiry5",
+        "v2426_rate_limit_audit_endpoint": "/api/paper/rate-limit-audit",
+        "v2426_rate_limit_audit_additional_td_credits": 0,
+        "v2426_m15_research_expiry_minutes": 5,
+        "v2426_live_and_paper_signal_rules_unchanged": True,
     }
 
 
@@ -6066,6 +6386,9 @@ app.post("/api/backtest/research/m1-m15", dependencies=[Depends(_paper_auth)])(
 )
 app.post("/api/backtest/research/expiry5", dependencies=[Depends(_paper_auth)])(
     backtest_expiry_five_research
+)
+app.post("/api/backtest/research/m15-expiry5", dependencies=[Depends(_paper_auth)])(
+    backtest_m15_five_research
 )
 
 
@@ -6354,6 +6677,16 @@ def paper_diagnostics(hours: int = Query(default=24, ge=1, le=168)):
     })
 
 
+@app.get("/api/paper/rate-limit-audit", dependencies=[Depends(_paper_auth)])
+def paper_rate_limit_audit(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only cause breakdown for logged 429/busy scans. Zero TD credits."""
+    return make_json_safe({
+        "version": VERSION, "mode": "DEMO_ONLY",
+        "statistics": _paper_query_rate_audit(hours=hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
 @app.get("/api/paper/shadow", dependencies=[Depends(_paper_auth)])
 def paper_shadow(hours: int = Query(default=24, ge=1, le=168)):
     """Authenticated, read-only M5 shadow audit; no API requests to provider."""
@@ -6449,7 +6782,21 @@ def paper_scan(req: PaperScanRequest):
             status = "SCAN_BUSY" if code == "SCAN_BUSY" else "API_RATE_LIMITED"
             reason = str(detail.get("reason") or detail.get("message") or status)
             m1_diagnostics = detail.get("m1_diagnostics") or {}
-            rejected_timing = {"candles": {"1min": m1_diagnostics}} if m1_diagnostics else None
+            rejected_snapshot = _td_quota_snapshot()
+            rejected_timing = {
+                "candles": {"1min": m1_diagnostics} if m1_diagnostics else {},
+                "rate_limit_audit": {
+                    "reason_code": (str(detail.get("reason") or "SCAN_BUSY")
+                                    if status == "SCAN_BUSY"
+                                    else str(detail.get("reason") or "UNKNOWN")),
+                    "retry_after_seconds": detail.get("retry_after_seconds"),
+                    "local_minute_used": rejected_snapshot["local_minute_used"],
+                    "local_day_used": rejected_snapshot["local_day_used"],
+                    "local_minute_budget": rejected_snapshot["local_minute_budget"],
+                    "local_day_limit": rejected_snapshot["provider_plan_daily_limit"],
+                    "provider_429_detected": str(detail.get("reason") or "").startswith("UPSTREAM_"),
+                },
+            }
             return _paper_record_scan_result(pair, timeframe, {
                 "status": status,
                 "stored": False,
