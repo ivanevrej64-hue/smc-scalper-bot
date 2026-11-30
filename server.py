@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.26"
+VERSION = "2.4.27"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6007,7 +6007,8 @@ def _v2426_cooldown_events(events, minutes):
 
 
 def run_m15_five_research(pair, candle_count=2000, market_mode="regular_forex",
-                          cron_offset=7, cooldown=5, history_override=None):
+                          cron_offset=7, cooldown=5, history_override=None,
+                          _return_event_data=False):
     """Fixed hypothesis comparison; 5min proxy, paired slots, no future candles.
 
     history_override is ONLY for offline tests. No DB/paper writes here.
@@ -6130,7 +6131,7 @@ def run_m15_five_research(pair, candle_count=2000, market_mode="regular_forex",
             "late_30pct_evaluated_window_cooldown_reference": _research_settlement(
                 late, m1, pair, cron_offset, cooldown, expiry_minutes=5),
         }
-    return make_json_safe({
+    report = make_json_safe({
         "version": VERSION, "mode": "RESEARCH_ONLY_NO_EXECUTION", "pair": pair,
         "market_mode": market_mode, "reference_expiry_minutes": 5,
         "requested_m1_candles": int(candle_count),
@@ -6156,6 +6157,11 @@ def run_m15_five_research(pair, candle_count=2000, market_mode="regular_forex",
             "No real or paper trade execution; no database writes.",
         ],
     })
+    if _return_event_data:
+        # Internal, non-HTTP path. 2.4.27 reuses EXACT same generated events
+        # and historical bars, avoiding a second round of provider calls.
+        return report, {key: list(row["events"]) for key, row in counters.items()}, m1
+    return report
 
 
 def backtest_m15_five_research(req: M15FiveResearchRequest):
@@ -6173,6 +6179,229 @@ def backtest_m15_five_research(req: M15FiveResearchRequest):
         )
     finally:
         _TD_LIVE_SCAN_LOCK.release()
+
+# ==================================================
+# v2.4.27 — DIRECTION / FX SESSION / DAY RESEARCH, 5-MIN EXPIRY
+# ==================================================
+# MANUAL ONLY. No changes to /api/signal, /api/paper/scan, automatic cron,
+# paper DB, expiry shadow, M1 freshness, score or Twelve Data credit guards.
+# Existing v2.4.26 single-pass research provides all events and one M1 history.
+
+V2427_SESSION_NAMES = (
+    "london_new_york_overlap", "london_only", "new_york_only",
+    "asia_tokyo", "outside_named_sessions",
+)
+V2427_DIRECTION_NAMES = ("CALL", "PUT")
+V2427_VARIANTS = tuple(V2426_M15_VARIANTS)
+V2427_PIP_ADVERSE = (0.0, 0.5, 1.0)
+
+
+class DirectionSessionFiveRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: str = Field(default="regular_forex")
+    cron_utc_minute_offset: int = Field(default=7, ge=0, le=9)
+    cooldown_minutes: int = Field(default=5, ge=0, le=30)
+
+
+def _v2427_session(at):
+    """UTC instant -> non-overlapping, DST-aware *approximate* FX sessions.
+
+    Priority is London/NY overlap, London, NY, Tokyo. All session windows
+    are local civil time; these are descriptive windows, NOT broker sessions.
+    """
+    at = pd.Timestamp(at)
+    if at.tzinfo is None:
+        raise ValueError("Session times must be timezone-aware")
+    london = at.tz_convert("Europe/London")
+    ny = at.tz_convert("America/New_York")
+    tokyo = at.tz_convert("Asia/Tokyo")
+    is_london = (london.weekday() < 5 and 8 <= london.hour < 17)
+    is_ny = (ny.weekday() < 5 and 8 <= ny.hour < 17)
+    is_tokyo = (tokyo.weekday() < 5 and 9 <= tokyo.hour < 18)
+    if is_london and is_ny:
+        return "london_new_york_overlap"
+    if is_london:
+        return "london_only"
+    if is_ny:
+        return "new_york_only"
+    if is_tokyo:
+        return "asia_tokyo"
+    return "outside_named_sessions"
+
+
+def _v2427_resolve_events(events, m1, pair):
+    """Close-vs-close 5-minute proxy, no forward bar or broker prices.
+
+    Unresolved exact exits are retained as unresolved and NEVER treated as
+    losses or omitted from the eligible event count.
+    """
+    resolved = []
+    pip_size = _pip_size_for_pair(pair)
+    for event in sorted(events, key=lambda row: row["entry_time"]):
+        at = pd.Timestamp(event["entry_time"])
+        if at.tzinfo is None:
+            raise ValueError("Event entry_time needs timezone")
+        direction = event["signal"]
+        if direction not in V2427_DIRECTION_NAMES:
+            raise ValueError("Non-trading event in research set")
+        exit_data = _m1_candle_at_expiry(m1, at + pd.Timedelta(minutes=5))
+        outcome_map = {}
+        if exit_data is not None:
+            exit_price = float(exit_data["exit_price"])
+            for pips in V2427_PIP_ADVERSE:
+                entry_price = float(event["entry_price"])
+                entry_price += (1 if direction == "CALL" else -1) * pips * pip_size
+                outcome_map[str(pips)] = _expiry_outcome(direction, entry_price, exit_price)
+        resolved.append({
+            "entry_time": at,
+            "direction": direction,
+            "session": _v2427_session(at),
+            "utc_day": at.strftime("%Y-%m-%d"),
+            "utc_weekday": at.strftime("%A"),
+            "outcome_by_adverse_pips": outcome_map,
+            "has_exact_exit": bool(exit_data is not None),
+        })
+    return resolved
+
+
+def _v2427_group_stats(rows):
+    """Stake-based model 80% payout. WIN +0.8, LOSS -1, DRAW zero."""
+    seen = len(rows)
+    def count(pips):
+        settled = [r["outcome_by_adverse_pips"].get(str(pips)) for r in rows]
+        counts = {n: settled.count(n) for n in ("WIN", "LOSS", "DRAW")}
+        n = sum(counts.values())
+        decided = counts["WIN"] + counts["LOSS"]
+        profit = counts["WIN"] * 0.8 - counts["LOSS"]
+        return {
+            "wins": counts["WIN"], "losses": counts["LOSS"],
+            "draws": counts["DRAW"],
+            "win_rate_excluding_draws_percent": round(100 * counts["WIN"] / decided, 2) if decided else None,
+            "net_stake_units_at_80pct_payout": round(profit, 4),
+            "return_on_resolved_stakes_percent": round(100 * profit / n, 2) if n else None,
+        }
+    baseline = count(0.0)
+    return {
+        "eligible_events": seen,
+        "resolved": sum(row["has_exact_exit"] for row in rows),
+        "unresolved_exact_exit": sum(not row["has_exact_exit"] for row in rows),
+        **baseline,
+        "adverse_entry_0_5_pips": count(0.5),
+        "adverse_entry_1_0_pips": count(1.0),
+        "low_sample_under_30_resolved": sum(row["has_exact_exit"] for row in rows) < 30,
+    }
+
+
+def _v2427_summarize_variant(events, m1, pair, cooldown, cron_offset, split_at):
+    """Group AFTER global chronological cooldown: no per-group cherry-picking."""
+    raw = _v2427_resolve_events(events, m1, pair)
+    selected = _v2426_cooldown_events(events, cooldown)
+    settled = _v2427_resolve_events(selected, m1, pair)
+    def by_dimension(data, key, groups=None):
+        keys = list(groups) if groups is not None else sorted({row[key] for row in data})
+        return {label: _v2427_group_stats([r for r in data if r[key] == label]) for label in keys}
+    session_direction = {
+        session: by_dimension([r for r in settled if r["session"] == session],
+                              "direction", V2427_DIRECTION_NAMES)
+        for session in V2427_SESSION_NAMES
+    }
+    early = [r for r in settled if split_at is None or r["entry_time"] < split_at]
+    late = [r for r in settled if split_at is not None and r["entry_time"] >= split_at]
+    cron = [r for r in settled if r["entry_time"].minute % 10 == cron_offset]
+    return {
+        "raw": _v2427_group_stats(raw),
+        "cooldown": _v2427_group_stats(settled),
+        "raw_by_direction": by_dimension(raw, "direction", V2427_DIRECTION_NAMES),
+        "cooldown_by_direction": by_dimension(settled, "direction", V2427_DIRECTION_NAMES),
+        "cooldown_by_session": by_dimension(settled, "session", V2427_SESSION_NAMES),
+        "cooldown_by_session_and_direction": session_direction,
+        "cooldown_by_utc_day": by_dimension(settled, "utc_day"),
+        "cooldown_by_utc_weekday": by_dimension(settled, "utc_weekday"),
+        "chronological_early_by_direction": by_dimension(early, "direction", V2427_DIRECTION_NAMES),
+        "chronological_late_by_direction": by_dimension(late, "direction", V2427_DIRECTION_NAMES),
+        "cron_slot_proxy_by_direction": by_dimension(cron, "direction", V2427_DIRECTION_NAMES),
+        "cron_slot_proxy_total": _v2427_group_stats(cron),
+    }
+
+
+def run_direction_session_five_research(pair, candle_count=2000,
+                                        market_mode="regular_forex", cron_offset=7,
+                                        cooldown=5, history_override=None):
+    """Same v2.4.26 event-generation pass, 0 extra Twelve Data histories."""
+    report, events_by_variant, m1 = run_m15_five_research(
+        pair, candle_count, market_mode, cron_offset, cooldown, history_override,
+        _return_event_data=True,
+    )
+    split_text = report["early_late_split_at_utc"]
+    split = pd.Timestamp(split_text) if split_text is not None else None
+    variants = {
+        name: _v2427_summarize_variant(events_by_variant[name], m1, pair,
+                                       cooldown, cron_offset, split)
+        for name in V2427_VARIANTS
+    }
+    # Paired same-window incremental contributions, not independent forecasts.
+    baseline = events_by_variant["baseline_2425"]
+    variants["m15_safe_h1_aligned_only"]["incremental_vs_baseline_by_direction"] = {
+        direction: _v2427_group_stats([
+            row for row in _v2427_resolve_events(
+                _research_event_difference(events_by_variant["m15_safe_h1_aligned_only"], baseline),
+                m1, pair) if row["direction"] == direction
+        ]) for direction in V2427_DIRECTION_NAMES
+    }
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "pair": pair, "market_mode": market_mode,
+        "reference_expiry_minutes": 5,
+        "requested_m1_candles": candle_count,
+        "available_candles": report["available_candles"],
+        "evaluated_points": report["evaluated_points"],
+        "skipped_insufficient_history": report["skipped_insufficient_history"],
+        "future_candle_violations": report["future_candle_violations"],
+        "one_shared_event_generation_pass": True,
+        "additional_twelvedata_credits_vs_v2426_research": 0,
+        "manual_research_twelvedata_history_calls": 4 if history_override is None else 0,
+        "five_minute_cooldown_applied_globally_before_grouping": True,
+        "cooldown_minutes": cooldown, "cron_utc_minute_offset": cron_offset,
+        "chronological_split_utc": split_text,
+        "session_definition": {
+            "timezone_rules": "Civil clocks with Europe/London, America/New_York, Asia/Tokyo DST where applicable",
+            "london": "08:00-16:59 Europe/London, weekdays",
+            "new_york": "08:00-16:59 America/New_York, weekdays",
+            "tokyo": "09:00-17:59 Asia/Tokyo, weekdays",
+            "priority": list(V2427_SESSION_NAMES),
+            "warning": "Approximate session labels; not broker trading hours or guaranteed liquidity",
+        },
+        "variants": variants,
+        "caveats": [
+            "Same source bars and signal event timestamps as v2.4.26, not independently sampled.",
+            "Results use previous CLOSED M1 as entry and exactly five minutes later M1 close as exit, not broker fill.",
+            "Cron minute matching is a slot proxy, not proof of signal receipt or available provider candles.",
+            "Cooldown applied globally before direction/session/day grouping; remaining trades may still be dependent.",
+            "Per-session/day/direction groups with fewer than 30 exact exits are flagged low_sample; even larger groups do not prove profitability.",
+            "Do not select the best-looking session after seeing these same results as a validated trading strategy.",
+            "Adverse entry pips are synthetic price changes, not latency or real broker quotes.",
+            "No automatic trade execution, paper DB writes or cron change.",
+        ],
+    })
+
+
+def backtest_direction_session_five(req: DirectionSessionFiveRequest):
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "Another scan or research run is active",
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        return run_direction_session_five_research(
+            req.pair.strip().upper(), req.candles, req.market_mode,
+            req.cron_utc_minute_offset, req.cooldown_minutes,
+        )
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
 
 # ==================================================
 # HEALTH
@@ -6254,6 +6483,11 @@ def api_health():
         "v2426_rate_limit_audit_additional_td_credits": 0,
         "v2426_m15_research_expiry_minutes": 5,
         "v2426_live_and_paper_signal_rules_unchanged": True,
+        "v2427_direction_session_research_endpoint": "/api/backtest/research/direction-session5",
+        "v2427_research_expiry_minutes": 5,
+        "v2427_session_timezones_dst_aware": True,
+        "v2427_additional_cron_twelvedata_credits": 0,
+        "v2427_live_and_paper_signal_rules_unchanged": True,
     }
 
 
@@ -6389,6 +6623,9 @@ app.post("/api/backtest/research/expiry5", dependencies=[Depends(_paper_auth)])(
 )
 app.post("/api/backtest/research/m15-expiry5", dependencies=[Depends(_paper_auth)])(
     backtest_m15_five_research
+)
+app.post("/api/backtest/research/direction-session5", dependencies=[Depends(_paper_auth)])(
+    backtest_direction_session_five
 )
 
 
