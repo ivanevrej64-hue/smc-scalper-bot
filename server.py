@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.27"
+VERSION = "2.4.28"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -2986,6 +2986,8 @@ def _paper_scan_diagnostic_payload(timing):
         payload[V2425_EXPIRY5_NAMESPACE] = timing["expiry5_shadow_observation"]
     if (timing or {}).get("rate_limit_audit") is not None:
         payload[V2426_RATE_AUDIT_NAMESPACE] = timing["rate_limit_audit"]
+    if (timing or {}).get("forward5_observation") is not None:
+        payload[V2428_FORWARD_NAMESPACE] = timing["forward5_observation"]
     return payload
 
 
@@ -6488,6 +6490,14 @@ def api_health():
         "v2427_session_timezones_dst_aware": True,
         "v2427_additional_cron_twelvedata_credits": 0,
         "v2427_live_and_paper_signal_rules_unchanged": True,
+        "v2428_forward_shadow_expiry_minutes": 5,
+        "v2428_forward_report_endpoint": "/api/paper/forward5",
+        "v2428_coverage_report_endpoint": "/api/paper/coverage",
+        "v2428_forward_clock": "SERVER_PAPER_OBSERVATION_AFTER_DECISION_NOT_CLIENT_BROKER",
+        "v2428_entry_price": "PREVIOUS_CLOSED_M1_PROXY_NOT_BROKER_FILL",
+        "v2428_exit_price": "FIRST_CLOSED_M1_AT_OR_AFTER_SERVER_RECEIPT_PLUS_5MIN",
+        "v2428_extra_twelvedata_credits_per_scan": 0,
+        "v2428_live_scoring_and_safety_unchanged": True,
     }
 
 
@@ -6823,6 +6833,10 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
             _paper_expiry5_settle_pending(pair, timing["shadow_closed_m1"])
         except Exception:
             logger.exception("Optional 5-minute shadow settlement failed")
+        try:
+            _v2428_forward_settle_pending(pair, timing["shadow_closed_m1"])
+        except Exception:
+            logger.exception("Optional v2.4.28 server-receipt five-minute settlement failed")
     return {
         **result,
         "scan_logged": True,
@@ -6836,6 +6850,8 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
            if timing.get("combo_shadow_observation") is not None else {}),
         **({"expiry5_shadow_observation": timing["expiry5_shadow_observation"]}
            if timing.get("expiry5_shadow_observation") is not None else {}),
+        **({"forward5_observation": timing["forward5_observation"]}
+           if timing.get("forward5_observation") is not None else {}),
     }
 
 
@@ -6871,6 +6887,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["shadow_observation"] = candles.get("_v2421_shadow")
             item["combo_shadow_observation_v2424"] = candles.get(V2424_COMBO_NAMESPACE)
             item["expiry5_shadow_observation_v2425"] = candles.get(V2425_EXPIRY5_NAMESPACE)
+            item["forward5_observation_v2428"] = candles.get(V2428_FORWARD_NAMESPACE)
             item["shadow_blockers_v2422"] = (
                 (candles.get("_v2421_shadow") or {}).get("blocker_audit_v2422")
                 if isinstance(candles.get("_v2421_shadow"), dict) else None
@@ -6883,6 +6900,7 @@ def paper_monitor(limit: int = Query(default=12, ge=1, le=50)):
             item["shadow_observation"] = None
             item["combo_shadow_observation_v2424"] = None
             item["expiry5_shadow_observation_v2425"] = None
+            item["forward5_observation_v2428"] = None
             item["shadow_blockers_v2422"] = None
         runs.append(item)
     return {
@@ -6987,6 +7005,387 @@ def paper_schedule(hours: int = Query(default=24, ge=1, le=168),
     })
 
 
+# ==================================================
+# v2.4.28 - Forward observation anchored to a SERVER scan receipt timestamp.
+# No broker price, client receipt timestamp, additional API calls, or trades.
+# ==================================================
+
+V2428_FORWARD_NAMESPACE = "_v2428_forward5"
+V2428_FORWARD_SCHEMA = "v2428_server_receipt_closed_m1_exit_proxy_v1"
+
+
+def _v2428_rejected_scan(scan_received_at_utc, status):
+    return {
+        "schema": V2428_FORWARD_SCHEMA,
+        "status": "REJECTED_SCAN",
+        "rejection_status": str(status),
+        "scan_request_received_at_server_utc": _paper_iso(scan_received_at_utc),
+        "states": {},
+        "no_broker_price_or_execution": True,
+    }
+
+
+def _v2428_forward_observation(scan_received_at_utc, signal_data,
+                               combo_observation, timing, *, fresh):
+    """Record a prospective SIGNAL at the second server-side freshness check.
+
+    The entry CLOSE predates the recorded decision. We explicitly do NOT claim
+    a contemporaneous quote at decision time or executable 5-minute broker P&L.
+    """
+    scan_started = _paper_time(scan_received_at_utc)
+    decision_at = _paper_time((signal_data.get("freshness") or {})["observed_at_utc"])
+    scan_processed = _paper_time(timing["observed_at_utc"])
+    m1_open = _paper_time(signal_data["candle_time"])
+    reference_close_at = m1_open + TIMEFRAMES["1min"]
+    combo = combo_observation if isinstance(combo_observation, dict) else {}
+    if combo.get("schema") == V2424_COMBO_SCHEMA and combo.get("status") == "OBSERVED":
+        experimental = str(combo.get("combo_raw_signal") or "WAIT")
+        experimental_source = "v2424_combo_shadow"
+    else:
+        experimental = "UNAVAILABLE"
+        experimental_source = "unavailable"
+    baseline = str(signal_data.get("raw_signal_before_freshness_gate") or "WAIT")
+    target = scan_processed + pd.Timedelta(minutes=5)
+    states = {}
+    for variant, direction in (("baseline", baseline), ("m5_m1_combo", experimental)):
+        is_candidate = direction in ("CALL", "PUT")
+        states[variant] = {
+            "direction": direction,
+            "outcome_status": ("PENDING_SERVER_RECEIPT_5MIN_M1_PROXY" if fresh and is_candidate
+                               else "REJECTED_STALE" if not fresh and is_candidate
+                               else "UNAVAILABLE" if direction == "UNAVAILABLE"
+                               else "NO_CANDIDATE"),
+            "proxy_outcome": None,
+        }
+    session = _v2427_session(scan_processed.isoformat())
+    return make_json_safe({
+        "schema": V2428_FORWARD_SCHEMA,
+        "status": "OBSERVED",
+        "pair": signal_data["pair"],
+        "scan_request_received_at_server_utc": _paper_iso(scan_started),
+        "analysis_started_at_utc": (signal_data.get("freshness") or {}).get("analysis_at_utc"),
+        "signal_decision_computed_at_server_utc": _paper_iso(decision_at),
+        "signal_observed_by_paper_server_utc": _paper_iso(scan_processed),
+        "server_request_to_paper_observation_ms": round((scan_processed - scan_started).total_seconds() * 1000, 3),
+        "decision_to_paper_observation_ms": round((scan_processed - decision_at).total_seconds() * 1000, 3),
+        "fresh_at_final_paper_gate": bool(fresh),
+        "freshness_age_seconds": timing.get("signal_age_seconds"),
+        "signal_candle_open_utc": _paper_iso(m1_open),
+        "reference_previous_closed_m1_at_utc": _paper_iso(reference_close_at),
+        "reference_previous_closed_m1_price": float(signal_data["price"]),
+        "previous_close_price_age_seconds": round((scan_processed - reference_close_at).total_seconds(), 3),
+        "forward_target_at_server_observation_plus_5min_utc": _paper_iso(target),
+        "expiry_minutes": 5,
+        "session_at_paper_observation": session,
+        "experiment_source": experimental_source,
+        "states": states,
+        "real_client_receipt_time_not_observed": True,
+        "reference_entry_price_is_previous_closed_M1_not_trade_price": True,
+        "reference_exit_price_is_first_closed_M1_at_or_after_target": True,
+        "no_broker_price_or_execution": True,
+        "additional_twelvedata_credits": 0,
+    })
+
+
+def _v2428_required_exit_open(target_utc):
+    """Earliest *fully closed* M1 whose close timestamp is >= exact target.
+
+    12:05:00 target -> 12:04 opening candle; 12:05:03 -> 12:05.
+    Last case over-shoots target by 57s and must be reported, not hidden.
+    """
+    target = _paper_time(target_utc)
+    minute = target.floor("min")
+    return minute - pd.Timedelta(minutes=1) if target == minute else minute
+
+
+def _v2428_settle_record(record, closed_m1):
+    """Pure settlement, only with ALREADY-DOWNLOADED CLOSED M1 candles."""
+    record = dict(record)
+    states = {k: dict(v) for k, v in (record.get("states") or {}).items()}
+    record["states"] = states
+    pending = [v for v in states.values()
+               if v.get("outcome_status") == "PENDING_SERVER_RECEIPT_5MIN_M1_PROXY"]
+    if not pending or not closed_m1:
+        return record, 0
+    target = _paper_time(record["forward_target_at_server_observation_plus_5min_utc"])
+    exit_open = _v2428_required_exit_open(target)
+    key = _paper_iso(exit_open)
+    # Keys are M1 OPEN timestamps. The core get_market_data() guarantees that
+    # these bars have fully closed as of the scan's shared as_of UTC clock.
+    closes = {_paper_iso(k): float(v) for k, v in closed_m1.items()}
+    if key not in closes:
+        return record, 0  # no fallback to another minute or interpolation
+    exit_price = closes[key]
+    close_at = exit_open + TIMEFRAMES["1min"]
+    overshoot = (close_at - target).total_seconds()
+    if not (0 <= overshoot < 60):
+        return record, 0
+    entry = float(record["reference_previous_closed_m1_price"])
+    settled = 0
+    for state in pending:
+        direction = state.get("direction")
+        if direction not in ("CALL", "PUT"):
+            continue
+        state["proxy_outcome"] = _expiry_outcome(direction, entry, exit_price)
+        state["outcome_status"] = "SETTLED_SERVER_RECEIPT_5MIN_CLOSED_M1_PROXY"
+        settled += 1
+    if settled:
+        record["proxy_exit_m1_open_utc"] = key
+        record["proxy_exit_m1_close_utc"] = _paper_iso(close_at)
+        record["proxy_exit_close_price"] = exit_price
+        record["proxy_expiry_overshoot_seconds"] = round(overshoot, 3)
+        record["settled_recorded_at_utc"] = _paper_iso(_paper_now())
+    return record, settled
+
+
+def _v2428_forward_settle_pending(pair, closed_m1):
+    """Settle prior real-time observations after a later authenticated scan."""
+    import json
+    if not closed_m1:
+        return 0
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=8))
+    updates = 0
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT id, last_candles_json FROM paper_scan_runs
+            WHERE pair=? AND scanned_at_utc>=? AND last_candles_json LIKE ?
+            ORDER BY scanned_at_utc DESC LIMIT 400
+        """, (pair, cutoff, '%"_v2428_forward5"%')).fetchall()
+        for row in rows:
+            payload = _paper_parse_diagnostic_payload(row["last_candles_json"])
+            record = payload.get(V2428_FORWARD_NAMESPACE)
+            if not isinstance(record, dict) or record.get("schema") != V2428_FORWARD_SCHEMA:
+                continue
+            updated, count = _v2428_settle_record(record, closed_m1)
+            if not count:
+                continue
+            payload[V2428_FORWARD_NAMESPACE] = updated
+            _paper_exec(conn, "UPDATE paper_scan_runs SET last_candles_json=? WHERE id=?",
+                        (json.dumps(make_json_safe(payload), ensure_ascii=False), row["id"]))
+            updates += count
+    return updates
+
+
+def _v2428_outcome_stats(events):
+    from collections import Counter
+    c = Counter(x["outcome"] for x in events)
+    wins, losses, draws = c["WIN"], c["LOSS"], c["DRAW"]
+    count = wins + losses + draws
+    net = round(0.8 * wins - losses, 4)
+    return {
+        "resolved": count, "wins": wins, "losses": losses, "draws": draws,
+        "win_rate_excluding_draws_percent": round(100 * wins / (wins + losses), 2) if wins + losses else None,
+        "model_net_stake_units_at_80pct_payout": net,
+        "model_return_on_stakes_percent": round(100 * net / count, 2) if count else None,
+        "low_sample_under_30": count < 30,
+    }
+
+
+def _v2428_forward_summary(rows, hours, truncated=False):
+    from collections import Counter, defaultdict
+    tallies, offsets = Counter(), []
+    events = defaultdict(list)
+    for row in rows:
+        obs = _paper_parse_diagnostic_payload(row["last_candles_json"]).get(V2428_FORWARD_NAMESPACE)
+        if not isinstance(obs, dict) or obs.get("schema") != V2428_FORWARD_SCHEMA:
+            continue
+        tallies["observations"] += 1
+        if obs.get("status") == "REJECTED_SCAN":
+            tallies["rejected_scans"] += 1
+            continue
+        if obs.get("status") != "OBSERVED":
+            tallies["errors"] += 1
+            continue
+        fresh = bool(obs.get("fresh_at_final_paper_gate"))
+        tallies["fresh" if fresh else "stale"] += 1
+        for variant in ("baseline", "m5_m1_combo"):
+            state = (obs.get("states") or {}).get(variant) or {}
+            direction = state.get("direction", "UNKNOWN")
+            tallies[f"{variant}:{direction}"] += int(fresh)
+            if not fresh or direction not in ("CALL", "PUT"):
+                continue
+            tallies[f"{variant}_candidate_observations"] += 1
+            if state.get("outcome_status") == "PENDING_SERVER_RECEIPT_5MIN_M1_PROXY":
+                tallies[f"{variant}_pending"] += 1
+            elif state.get("outcome_status") == "SETTLED_SERVER_RECEIPT_5MIN_CLOSED_M1_PROXY":
+                tallies[f"{variant}_settled"] += 1
+                offsets.append(obs.get("proxy_expiry_overshoot_seconds"))
+                pip = _pip_size_for_pair(obs.get("pair") or row.get("pair", "EUR/USD"))
+                previous_close = float(obs["reference_previous_closed_m1_price"])
+                next_close = float(obs["proxy_exit_close_price"])
+                adverse_sign = 1 if direction == "CALL" else -1
+                events[variant].append({
+                    "outcome_0_5_adverse": _expiry_outcome(direction, previous_close + adverse_sign * 0.5 * pip, next_close),
+                    "outcome_1_0_adverse": _expiry_outcome(direction, previous_close + adverse_sign * pip, next_close),
+                    "at": _paper_time(obs["signal_observed_by_paper_server_utc"]),
+                    "pair": obs.get("pair") or row.get("pair", "UNKNOWN"),
+                    "candle": obs.get("signal_candle_open_utc"),
+                    "direction": direction,
+                    "session": obs.get("session_at_paper_observation") or "unknown",
+                    "outcome": state.get("proxy_outcome"),
+                })
+    result = {}
+    for variant in ("baseline", "m5_m1_combo"):
+        ordered = sorted(events[variant], key=lambda x: x["at"])
+        # Dedupe repeated authenticated scans of the same M1 signal candle.
+        seen, unique = set(), []
+        for e in ordered:
+            identity = (e["pair"], e["candle"], e["direction"])
+            if identity not in seen:
+                seen.add(identity)
+                unique.append(e)
+        cooled, last = [], None
+        for e in unique:
+            if last is None or (e["at"] - last).total_seconds() >= 300:
+                cooled.append(e)
+                last = e["at"]
+        directions = {d: _v2428_outcome_stats([e for e in cooled if e["direction"] == d])
+                      for d in ("CALL", "PUT")}
+        by_session = {name: _v2428_outcome_stats([e for e in cooled if e["session"] == name])
+                      for name in ("london_new_york_overlap", "london_only", "new_york_only",
+                                   "asia_tokyo", "outside_named_sessions")}
+        by_session_direction = {
+            name: {direction: _v2428_outcome_stats(
+                [e for e in cooled if e["session"] == name and e["direction"] == direction]
+            ) for direction in ("CALL", "PUT")}
+            for name in by_session
+        }
+        by_day = {
+            day: _v2428_outcome_stats([e for e in cooled if e["at"].date().isoformat() == day])
+            for day in sorted({e["at"].date().isoformat() for e in cooled})
+        }
+        result[variant] = {
+            "fresh_raw_directions": {
+                d: tallies[f"{variant}:{d}"] for d in ("WAIT", "CALL", "PUT", "UNAVAILABLE")
+            },
+            "candidate_observations": tallies[f"{variant}_candidate_observations"],
+            "settled_observations": tallies[f"{variant}_settled"],
+            "pending_observations": tallies[f"{variant}_pending"],
+            "unique_settled_by_pair_candle_direction": len(unique),
+            "five_minute_cooldown": _v2428_outcome_stats(cooled),
+            "cooldown_adverse_entry_0_5_pips": _v2428_outcome_stats(
+                [{**e, "outcome": e["outcome_0_5_adverse"]} for e in cooled]),
+            "cooldown_adverse_entry_1_0_pips": _v2428_outcome_stats(
+                [{**e, "outcome": e["outcome_1_0_adverse"]} for e in cooled]),
+            "cooldown_by_direction": directions,
+            "cooldown_by_session": by_session,
+            "cooldown_by_session_and_direction": by_session_direction,
+            "cooldown_by_utc_day": by_day,
+        }
+    return {
+        "version": VERSION,
+        "window_hours": int(hours), "scans_examined": len(rows),
+        "truncated_to_safety_limit": bool(truncated),
+        "observations_v2428": tallies["observations"],
+        "fresh_observations": tallies["fresh"],
+        "stale_observations": tallies["stale"],
+        "rejected_scans": tallies["rejected_scans"],
+        "observation_errors": tallies["errors"],
+        "reference_expiry_minutes": 5,
+        "variants": result,
+        "modelled_entry_price": "LAST_FULLY_CLOSED_M1_PRECEDING_SERVER_DECISION",
+        "proxy_exit_clock": "FIRST_CLOSED_M1_AT_OR_AFTER_SERVER_PAPER_RECEIPT_PLUS_5MIN",
+        "proxy_expiry_overshoot_avg_seconds": (round(sum(float(x) for x in offsets if x is not None) /
+                                                     len([x for x in offsets if x is not None]), 2)
+                                               if any(x is not None for x in offsets) else None),
+        "broker_price_known": False,
+        "client_receipt_time_known": False,
+        "provider_credits_for_report": 0,
+        "actual_broker_entries": 0,
+        "note": "Prospective reference-close price can be older than scan; close-at-or-after target may be up to 60s late. Results are NOT broker execution or validated profitability.",
+    }
+
+
+def _v2428_forward_query(hours=24):
+    _paper_initialize()
+    cap = 5000
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT pair, last_candles_json FROM paper_scan_runs
+            WHERE scanned_at_utc >= ? ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return _v2428_forward_summary([dict(row) for row in rows[:cap]], hours, truncated=len(rows) > cap)
+
+
+def _v2428_coverage_summary(rows, hours, expected_interval_minutes=10, truncated=False):
+    from collections import Counter
+    buckets, status, source = Counter(), Counter(), Counter()
+    durations_ms, known_ages = [], []
+    stamps = []
+    for row in rows:
+        status[row["result_status"]] += 1
+        obs = _paper_parse_diagnostic_payload(row["last_candles_json"]).get(V2428_FORWARD_NAMESPACE)
+        if isinstance(obs, dict) and obs.get("scan_request_received_at_server_utc"):
+            received = _paper_time(obs["scan_request_received_at_server_utc"])
+            source["server_request_receipt"] += 1
+            elapsed = obs.get("server_request_to_paper_observation_ms")
+            if isinstance(elapsed, (int, float)):
+                durations_ms.append(float(elapsed))
+            age = obs.get("freshness_age_seconds")
+            if isinstance(age, (int, float)):
+                known_ages.append(float(age))
+        else:
+            received = _paper_time(row["scanned_at_utc"])
+            source["legacy_completion_fallback"] += 1
+        stamps.append(received)
+        minute = received.hour * 60 + received.minute
+        buckets[minute % expected_interval_minutes] += 1
+    stamps.sort()
+    gaps = [(right - left).total_seconds() / 60 for left, right in zip(stamps, stamps[1:])]
+    return {
+        "version": VERSION, "window_hours": int(hours),
+        "scans_examined": len(rows), "truncated_to_safety_limit": bool(truncated),
+        "expected_interval_minutes_for_grouping_only": int(expected_interval_minutes),
+        "request_minute_modulo_interval": {str(i): buckets[i] for i in range(expected_interval_minutes)},
+        "timestamp_sources": dict(source), "scan_status_counts": dict(status),
+        "mean_server_request_to_paper_observation_ms": (round(sum(durations_ms)/len(durations_ms), 1) if durations_ms else None),
+        "mean_observed_m1_age_seconds": (round(sum(known_ages)/len(known_ages), 2) if known_ages else None),
+        "median_interval_between_observed_requests_minutes": (round(float(pd.Series(gaps).median()), 3) if gaps else None),
+        "large_gaps_gt_1_5_expected_interval": sum(x > 1.5 * expected_interval_minutes for x in gaps),
+        "verified_external_cron_trigger_times": None,
+        "verified_missed_signals_between_scans": None,
+        "multiple_external_schedules_detected": None,
+        "additional_twelvedata_credits": 0,
+        "note": "This is a distribution of authenticated SERVER HTTP receipt timestamps, not verified cron-job.org triggers. Legacy rows use completion time. Market closure/manual testing changes gaps. No missed-trade claims.",
+    }
+
+
+def _v2428_coverage_query(hours=24, expected_interval_minutes=10):
+    _paper_initialize()
+    cap = 5000
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT scanned_at_utc, result_status, last_candles_json
+            FROM paper_scan_runs WHERE scanned_at_utc >= ?
+            ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return _v2428_coverage_summary([dict(row) for row in rows[:cap]], hours,
+                                   expected_interval_minutes, truncated=len(rows)>cap)
+
+
+@app.get("/api/paper/forward5", dependencies=[Depends(_paper_auth)])
+def paper_forward_five(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only, server-observed forward 5min proxy. No provider calls."""
+    return make_json_safe({
+        "version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics": _v2428_forward_query(hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
+@app.get("/api/paper/coverage", dependencies=[Depends(_paper_auth)])
+def paper_coverage(hours: int = Query(default=24, ge=1, le=168),
+                   expected_interval_minutes: int = Query(default=10, ge=1, le=60)):
+    """Observed scan receipts, not authoritative external cron logs."""
+    return make_json_safe({
+        "version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics": _v2428_coverage_query(hours, expected_interval_minutes),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
 @app.get("/api/paper/health", dependencies=[Depends(_paper_auth)])
 def paper_health():
     _paper_initialize()
@@ -7000,6 +7399,7 @@ def paper_health():
 @app.post("/api/paper/scan", dependencies=[Depends(_paper_auth)])
 def paper_scan(req: PaperScanRequest):
     """DEMO observation only. Persist both fresh WAIT and stale scan diagnostics."""
+    v2428_scan_received_at_utc = _paper_now()
     _paper_initialize()
     pair = req.pair.strip().upper()
     timeframe = req.timeframe.strip()
@@ -7021,6 +7421,7 @@ def paper_scan(req: PaperScanRequest):
             m1_diagnostics = detail.get("m1_diagnostics") or {}
             rejected_snapshot = _td_quota_snapshot()
             rejected_timing = {
+                "forward5_observation": _v2428_rejected_scan(v2428_scan_received_at_utc, status),
                 "candles": {"1min": m1_diagnostics} if m1_diagnostics else {},
                 "rate_limit_audit": {
                     "reason_code": (str(detail.get("reason") or "SCAN_BUSY")
@@ -7078,6 +7479,25 @@ def paper_scan(req: PaperScanRequest):
         timing["expiry5_shadow_observation"] = {
             "schema": V2425_EXPIRY5_SCHEMA,
             "status": "SHADOW_ERROR", "no_actual_entry_or_broker_execution": True,
+        }
+
+    # Optional new research observation. Never promotes a WAIT/stale result.
+    # Capture after the SECOND (paper) freshness gate, not the first analysis.
+    v2428_is_fresh = bool(
+        0 <= age_seconds <= PAPER_MAX_SIGNAL_AGE_SECONDS
+        and timing["status"] == "FRESH"
+    )
+    try:
+        timing["forward5_observation"] = _v2428_forward_observation(
+            v2428_scan_received_at_utc, signal_data,
+            combo_shadow_observation, timing,
+            fresh=v2428_is_fresh,
+        )
+    except Exception:
+        logger.exception("Optional v2.4.28 forward observation failed")
+        timing["forward5_observation"] = {
+            "schema": V2428_FORWARD_SCHEMA, "status": "SHADOW_ERROR",
+            "no_broker_price_or_execution": True,
         }
 
     # This also applies to WAIT scans; otherwise the monitor hides stale data.
