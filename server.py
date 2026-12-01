@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.28"
+VERSION = "2.4.29"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -73,6 +73,14 @@ M1_RETRY_ENABLED = os.getenv("M1_RETRY_ENABLED", "true").lower() in ("1", "true"
 M1_RETRY_MAX_ATTEMPTS = 2
 M1_RETRY_WAIT_SECONDS = 5.0
 M1_RETRY_SAFETY_MARGIN_SECONDS = 3.0
+
+# v2.4.29: Await the end of the existing 3-second CLOSED-bar safety window
+# before pinning the shared live snapshot clock on authenticated paper scans.
+# This does not loosen PAPER_MAX_SIGNAL_AGE_SECONDS, change H1/M15/M5/M1,
+# or request additional history. Bound <= 3.5 seconds for scheduler timeout.
+M1_BOUNDARY_SYNC_ENABLED = os.getenv("M1_BOUNDARY_SYNC_ENABLED", "true").lower() in ("1", "true", "yes")
+M1_BOUNDARY_SYNC_EXTRA_SECONDS = 0.35
+M1_BOUNDARY_SYNC_MAX_WAIT_SECONDS = 3.5
 
 MIN_SCORE = 70
 MIN_M5_SCORE_EDGE = 10
@@ -3107,6 +3115,50 @@ def _paper_query_diagnostic_summary(hours=24):
 # ==================================================
 # API: SIGNAL
 # ==================================================
+
+def _v2429_m1_boundary_sync(*, clock=None, sleeper=None):
+    """Synchronize only an authenticated paper scan near the minute boundary.
+
+    The initial four-timeframe as-of clock is taken AFTER this bounded wait.
+    We never advance a previously fixed as-of snapshot, retroactively select
+    an unclosed candle, or issue an extra Twelve Data request.
+
+    clock/sleeper injection is solely for offline deterministic tests.
+    """
+    import time as _time
+    if clock is None:
+        clock = lambda: pd.Timestamp.now(tz="UTC")
+    if sleeper is None:
+        sleeper = _time.sleep
+    first = pd.Timestamp(clock())
+    if first.tzinfo is None:
+        raise ValueError("M1 synchronization clock must be timezone-aware")
+    first = first.tz_convert("UTC")
+    second = first.second + first.microsecond / 1_000_000 + first.nanosecond / 1_000_000_000
+    target_second = CANDLE_SAFETY_SECONDS + M1_BOUNDARY_SYNC_EXTRA_SECONDS
+    requested_wait = max(0.0, target_second - second)
+    reason = "ALREADY_AFTER_CANDLE_SAFETY_WINDOW"
+    if not M1_BOUNDARY_SYNC_ENABLED:
+        requested_wait, reason = 0.0, "DISABLED"
+    elif requested_wait > M1_BOUNDARY_SYNC_MAX_WAIT_SECONDS:
+        requested_wait, reason = 0.0, "WAIT_EXCEEDS_SAFETY_CAP"
+    elif requested_wait > 0:
+        reason = "WAITED_FOR_CLOSED_M1_SAFETY_WINDOW"
+        sleeper(requested_wait)
+    final = pd.Timestamp(clock()).tz_convert("UTC")
+    return {
+        "enabled": bool(M1_BOUNDARY_SYNC_ENABLED),
+        "status": reason,
+        "alignment_checked_at_utc": first.isoformat(),
+        "alignment_checked_second": round(second, 3),
+        "target_second_after_minute_boundary": round(target_second, 3),
+        "requested_wait_ms": round(requested_wait * 1000, 1),
+        "actual_elapsed_ms": round(max(0.0, (final - first).total_seconds()) * 1000, 1),
+        "snapshot_ready_at_utc": final.isoformat(),
+        "snapshot_ready_second": round(final.second + final.microsecond / 1_000_000, 3),
+        "no_additional_provider_calls": True,
+    }
+
 
 def _execute_live_scan(req: SignalRequest, *, shadow_capture=False):
     """Shared, quota-protected scan. Shadow metadata is paper-only and private."""
@@ -6498,6 +6550,13 @@ def api_health():
         "v2428_exit_price": "FIRST_CLOSED_M1_AT_OR_AFTER_SERVER_RECEIPT_PLUS_5MIN",
         "v2428_extra_twelvedata_credits_per_scan": 0,
         "v2428_live_scoring_and_safety_unchanged": True,
+        "v2429_m1_boundary_sync_enabled": M1_BOUNDARY_SYNC_ENABLED,
+        "v2429_m1_boundary_sync_max_wait_seconds": M1_BOUNDARY_SYNC_MAX_WAIT_SECONDS,
+        "v2429_m1_safety_seconds_unchanged": CANDLE_SAFETY_SECONDS,
+        "v2429_m1_max_signal_age_seconds_unchanged": PAPER_MAX_SIGNAL_AGE_SECONDS,
+        "v2429_m1_sync_report_endpoint": "/api/paper/m1-sync",
+        "v2429_extra_twelvedata_credits": 0,
+        "v2429_paper_only_live_strategy_unchanged": True,
     }
 
 
@@ -7365,6 +7424,110 @@ def _v2428_coverage_query(hours=24, expected_interval_minutes=10):
                                    expected_interval_minutes, truncated=len(rows)>cap)
 
 
+# ==================================================
+# v2.4.29 — M1 paper-scan start synchronization, read-only audit
+# ==================================================
+
+def _v2429_m1_sync_summary(rows, hours, truncated=False):
+    from collections import Counter
+    count = Counter()
+    observed_seconds, elapsed_ms, waited_ms, fresh_ages, stale_ages = [], [], [], [], []
+    examples = []
+    for row in rows:
+        payload = _paper_parse_diagnostic_payload(row.get("last_candles_json"))
+        pipeline = payload.get("_v2419_live_pipeline") or {}
+        sync = pipeline.get("m1_scan_start_sync_v2429") if isinstance(pipeline, dict) else None
+        if not isinstance(sync, dict):
+            count["legacy_without_sync_audit"] += 1
+            continue
+        count["v2429_scans_with_sync_audit"] += 1
+        state = str(sync.get("status") or "UNKNOWN")
+        count[f"start_state:{state}"] += 1
+        status = str(row.get("result_status") or "UNKNOWN")
+        count[f"scan_status:{status}"] += 1
+        count[f"start_state_and_status:{state}:{status}"] += 1
+        if isinstance(sync.get("alignment_checked_second"), (int, float)):
+            second = float(sync["alignment_checked_second"])
+            observed_seconds.append(second)
+            count["arrived_in_first_3_seconds"] += int(second < CANDLE_SAFETY_SECONDS)
+            count["arrived_at_second_30_or_later"] += int(second >= 30)
+        if isinstance(sync.get("actual_elapsed_ms"), (int, float)):
+            elapsed_ms.append(float(sync["actual_elapsed_ms"]))
+        if isinstance(sync.get("requested_wait_ms"), (int, float)):
+            waited_ms.append(float(sync["requested_wait_ms"]))
+        age = row.get("signal_age_seconds")
+        if isinstance(age, (int, float)):
+            if status == "STALE_SKIPPED":
+                stale_ages.append(float(age))
+            elif row.get("freshness_status") == "FRESH":
+                fresh_ages.append(float(age))
+        diag = (payload.get("1min") or {}).get("provider_diagnostics") or {}
+        if isinstance(diag, dict) and diag.get("diagnosis"):
+            count[f"provider:{diag['diagnosis']}"] += 1
+        if len(examples) < 5:
+            examples.append({
+                "arrival_second": sync.get("alignment_checked_second"),
+                "wait_ms": sync.get("requested_wait_ms"),
+                "snapshot_second": sync.get("snapshot_ready_second"),
+                "start_state": state,
+                "scan_status": status,
+                "signal_age_seconds": age,
+            })
+    avg = lambda v: round(sum(v) / len(v), 2) if v else None
+    pref = lambda prefix: {k[len(prefix):]: v for k,v in sorted(count.items()) if k.startswith(prefix)}
+    return {
+        "version": VERSION,
+        "window_hours": int(hours),
+        "scans_examined": len(rows),
+        "truncated_to_safety_limit": bool(truncated),
+        "v2429_scans_with_sync_audit": count["v2429_scans_with_sync_audit"],
+        "legacy_without_sync_audit": count["legacy_without_sync_audit"],
+        "arrived_in_first_3_seconds": count["arrived_in_first_3_seconds"],
+        "arrived_at_second_30_or_later": count["arrived_at_second_30_or_later"],
+        "alignment_status_counts": pref("start_state:"),
+        "scan_status_counts_new_only": pref("scan_status:"),
+        "alignment_by_scan_status": pref("start_state_and_status:"),
+        "m1_provider_diagnoses_new_only": pref("provider:"),
+        "mean_wait_requested_ms": avg(waited_ms),
+        "mean_alignment_elapsed_ms": avg(elapsed_ms),
+        "mean_m1_age_fresh_seconds": avg(fresh_ages),
+        "mean_m1_age_stale_seconds": avg(stale_ages),
+        "recent_examples": examples,
+        "additional_twelvedata_credits": 0,
+        "note": (
+            "Counts are authenticated paper scans with v2.4.29 start-audit metadata. "
+            "Arrival seconds were measured by Render when the lock was acquired; "
+            "not cron-job.org trigger time. Aligning the first 3 seconds is a hypothesis-driven "
+            "fix, not proof that the provider will return a new closed bar. "
+            "No candle safety relaxation, broker fills, or retroactive scan replay."
+        ),
+    }
+
+
+def _v2429_m1_sync_query(hours=24):
+    _paper_initialize()
+    cap = 5000
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """
+            SELECT result_status, freshness_status, signal_age_seconds,
+                   last_candles_json FROM paper_scan_runs
+            WHERE scanned_at_utc >= ? ORDER BY scanned_at_utc DESC LIMIT ?
+        """, (cutoff, cap + 1)).fetchall()
+    return _v2429_m1_sync_summary([dict(row) for row in rows[:cap]], hours,
+                                   truncated=len(rows) > cap)
+
+
+@app.get("/api/paper/m1-sync", dependencies=[Depends(_paper_auth)])
+def paper_m1_sync(hours: int = Query(default=24, ge=1, le=168)):
+    """New paper-scanning alignment versus candle freshness; no source calls."""
+    return make_json_safe({
+        "version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics": _v2429_m1_sync_query(hours),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
 @app.get("/api/paper/forward5", dependencies=[Depends(_paper_auth)])
 def paper_forward_five(hours: int = Query(default=24, ge=1, le=168)):
     """Read-only, server-observed forward 5min proxy. No provider calls."""
@@ -7408,6 +7571,9 @@ def paper_scan(req: PaperScanRequest):
     if timeframe not in ("1min", "5min"):
         raise HTTPException(status_code=400, detail="Paper test supports 1min and 5min expiry")
 
+    # v2.4.29: a bounded wait BEFORE the unchanged live scan fixes the
+    # initial shared no-look-ahead snapshot timestamp. Paper endpoint only.
+    start_sync_audit = _v2429_m1_boundary_sync()
     try:
         signal_data = _execute_live_scan(
             SignalRequest(pair=pair, timeframe=timeframe), shadow_capture=True
@@ -7421,6 +7587,7 @@ def paper_scan(req: PaperScanRequest):
             m1_diagnostics = detail.get("m1_diagnostics") or {}
             rejected_snapshot = _td_quota_snapshot()
             rejected_timing = {
+                "live_pipeline": {"m1_scan_start_sync_v2429": start_sync_audit},
                 "forward5_observation": _v2428_rejected_scan(v2428_scan_received_at_utc, status),
                 "candles": {"1min": m1_diagnostics} if m1_diagnostics else {},
                 "rate_limit_audit": {
@@ -7453,7 +7620,8 @@ def paper_scan(req: PaperScanRequest):
     # Capture raw decision even if paper execution later marks M1 stale.
     # Never count stale snapshots as actionable signals in summary.
     timing["decision_audit"] = _live_decision_audit(signal_data)
-    timing["live_pipeline"] = signal_data.get("live_pipeline")
+    timing["live_pipeline"] = dict(signal_data.get("live_pipeline") or {})
+    timing["live_pipeline"]["m1_scan_start_sync_v2429"] = start_sync_audit
     candle_open = _paper_time(signal_data["candle_time"])
     available_at = candle_open + TIMEFRAMES["1min"]
     observed_at = _paper_now()  # repeat the safety check after get_signal returns
