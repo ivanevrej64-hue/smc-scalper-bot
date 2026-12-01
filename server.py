@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.29"
+VERSION = "2.4.30"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -36,6 +36,19 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+# v2.4.30 — request receipt audit; no added TwelveData calls.
+# This measures the time FastAPI first processes an HTTP request, NOT the
+# unobservable cron-job.org send timestamp or network/Render queuing delay.
+from fastapi import Request
+import time as _v2430_time
+
+@app.middleware("http")
+async def _v2430_http_receipt_audit(request: Request, call_next):
+    if request.url.path == "/api/paper/scan":
+        request.state.v2430_received_utc = pd.Timestamp.now(tz="UTC")
+        request.state.v2430_received_perf_ns = _v2430_time.perf_counter_ns()
+    return await call_next(request)
 
 TWELVEDATA_KEY = os.getenv("TWELVEDATA_KEY")
 
@@ -3160,18 +3173,32 @@ def _v2429_m1_boundary_sync(*, clock=None, sleeper=None):
     }
 
 
-def _execute_live_scan(req: SignalRequest, *, shadow_capture=False):
+def _execute_live_scan(req: SignalRequest, *, shadow_capture=False, audit=None):
     """Shared, quota-protected scan. Shadow metadata is paper-only and private."""
+    if audit is not None:
+        audit["lock_attempt_at_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
+        audit["lock_attempt_perf_ns"] = _v2430_time.perf_counter_ns()
     if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        if audit is not None:
+            audit["lock_acquired"] = False
+            audit["lock_wait_ms"] = 0.0  # Non-blocking lock, never queued
         raise HTTPException(status_code=429, detail={
             "code": "SCAN_BUSY",
             "message": "Another live scan is already running; duplicate request rejected without spending API credits.",
             "retry_after_seconds": 5,
         }, headers={"Retry-After": "5"})
     try:
+        if audit is not None:
+            audit["lock_acquired"] = True
+            audit["lock_acquired_at_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
+            audit["lock_wait_ms"] = round((_v2430_time.perf_counter_ns() - audit["lock_attempt_perf_ns"]) / 1e6, 3)
         _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        if audit is not None:
+            audit["provider_pipeline_started_at_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
         return _get_signal_core(req, shadow_capture=shadow_capture)
     finally:
+        if audit is not None:
+            audit["scan_call_finished_at_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
         _TD_LIVE_SCAN_LOCK.release()
 
 
@@ -6557,6 +6584,10 @@ def api_health():
         "v2429_m1_sync_report_endpoint": "/api/paper/m1-sync",
         "v2429_extra_twelvedata_credits": 0,
         "v2429_paper_only_live_strategy_unchanged": True,
+        "v2430_request_timing_audit_enabled": True,
+        "v2430_request_timing_report_endpoint": "/api/paper/request-timing",
+        "v2430_extra_twelvedata_credits": 0,
+        "v2430_live_scoring_and_safety_unchanged": True,
     }
 
 
@@ -7518,6 +7549,114 @@ def _v2429_m1_sync_query(hours=24):
                                    truncated=len(rows) > cap)
 
 
+# ==================================================
+# v2.4.30 — read-only HTTP receipt / alignment / M1 diagnostics
+# ==================================================
+
+def _v2430_timing_audit(received_utc, receipt_perf_ns, sync, lock,
+                         m1_candle_open=None):
+    """Versioned diagnostic only. No API/provider calls and no strategy changes."""
+    now = pd.Timestamp.now(tz="UTC")
+    received = pd.Timestamp(received_utc).tz_convert("UTC")
+    sync_at = pd.Timestamp(sync["alignment_checked_at_utc"])
+    # Expected 5-minute cron slots are supplied by the user's setup, NOT verified
+    # cron send timestamps. Delay includes outside-application latency.
+    slot = received.floor("5min")
+    def milliseconds(a, b):
+        if not a or not b:
+            return None
+        return round((pd.Timestamp(b) - pd.Timestamp(a)).total_seconds()*1000, 3)
+    audit = {
+        "schema": "request_timing_audit_v2430",
+        "http_application_received_at_utc": received.isoformat(),
+        "http_receipt_second": round(received.second + received.microsecond/1e6, 3),
+        "expected_cron_slot_utc_inferred": slot.isoformat(),
+        "seconds_after_inferred_5min_slot": round((received-slot).total_seconds(), 3),
+        "cron_send_time_verified": False,
+        "request_to_sync_ms": milliseconds(received, sync_at),
+        "sync_to_lock_attempt_ms": milliseconds(sync.get("snapshot_ready_at_utc"),lock.get("lock_attempt_at_utc")),
+        "lock_acquired": lock.get("lock_acquired"),
+        "lock_wait_ms": lock.get("lock_wait_ms"),
+        "lock_attempt_at_utc": lock.get("lock_attempt_at_utc"),
+        "lock_acquired_at_utc": lock.get("lock_acquired_at_utc"),
+        "provider_pipeline_started_at_utc": lock.get("provider_pipeline_started_at_utc"),
+        "scan_call_finished_at_utc": lock.get("scan_call_finished_at_utc"),
+        "provider_pipeline_wall_ms": milliseconds(lock.get("provider_pipeline_started_at_utc"), lock.get("scan_call_finished_at_utc")),
+        "http_receipt_to_audit_ms": (round((_v2430_time.perf_counter_ns()-receipt_perf_ns)/1e6, 3)
+                                      if receipt_perf_ns is not None else None),
+        "last_closed_m1_open_utc": m1_candle_open,
+        "no_additional_provider_calls": True,
+        "paper_only": True,
+    }
+    return audit
+
+
+def _v2430_timing_summary(rows, hours, truncated=False):
+    from collections import Counter
+    c = Counter()
+    examples=[]
+    receipt_delays=[]
+    lock_waits=[]
+    provider_ms=[]
+    for row in rows:
+        payload = _paper_parse_diagnostic_payload(row.get("last_candles_json"))
+        pipe = payload.get("_v2419_live_pipeline") or {}
+        a = pipe.get("request_timing_audit_v2430") if isinstance(pipe,dict) else None
+        if not isinstance(a,dict):
+            c["older_without_v2430_audit"] += 1
+            continue
+        c["audited"] += 1
+        status = str(row.get("result_status") or "UNKNOWN")
+        c["status:"+status] += 1
+        value=a.get("seconds_after_inferred_5min_slot")
+        if isinstance(value,(float,int)):
+            receipt_delays.append(float(value))
+            if value <= 3: c["within_first_3_seconds"] += 1
+            if value >= 30: c["at_second_30_or_later"] += 1
+        if isinstance(a.get("lock_wait_ms"),(float,int)):
+            lock_waits.append(float(a["lock_wait_ms"]))
+        if isinstance(a.get("provider_pipeline_wall_ms"),(float,int)):
+            provider_ms.append(float(a["provider_pipeline_wall_ms"]))
+        diag = (payload.get("1min") or {}).get("provider_diagnostics") or {}
+        if isinstance(diag,dict) and diag.get("diagnosis"):
+            c["provider:"+str(diag["diagnosis"])] += 1
+        if len(examples)<8:
+            examples.append({"receipt_utc":a.get("http_application_received_at_utc"),
+              "inferred_slot_utc":a.get("expected_cron_slot_utc_inferred"),
+              "slot_offset_seconds":value,"request_to_sync_ms":a.get("request_to_sync_ms"),
+              "lock_wait_ms":a.get("lock_wait_ms"),"provider_pipeline_ms":a.get("provider_pipeline_wall_ms"),
+              "m1_candle_open_utc":a.get("last_closed_m1_open_utc"),
+              "provider_diagnosis":diag.get("diagnosis") if isinstance(diag,dict) else None,
+              "scan_status":status})
+    mean=lambda x:round(sum(x)/len(x),3) if x else None
+    return {"version":VERSION,"window_hours":hours,"scans_examined":len(rows),
+      "v2430_audited_scans":c["audited"],"older_without_v2430_audit":c["older_without_v2430_audit"],
+      "http_received_within_first_3_seconds":c["within_first_3_seconds"],
+      "http_received_after_second_30":c["at_second_30_or_later"],
+      "mean_seconds_after_inferred_5min_slot":mean(receipt_delays),
+      "mean_lock_wait_ms":mean(lock_waits),"mean_provider_pipeline_ms":mean(provider_ms),
+      "scan_status_counts":{k[7:]:v for k,v in c.items() if k.startswith("status:")},
+      "provider_diagnoses":{k[9:]:v for k,v in c.items() if k.startswith("provider:")},
+      "recent_examples":examples,"truncated_to_safety_limit":bool(truncated),
+      "additional_twelvedata_credits":0,
+      "warning":"Scheduled slot is inferred from user-configured 5-minute schedule. Cron send and pre-ASGI Render/network delays are NOT independently measured. HTTP receipt is FastAPI middleware time. Nonblocking lock does not queue."}
+
+
+@app.get("/api/paper/request-timing", dependencies=[Depends(_paper_auth)])
+def paper_request_timing(hours: int = Query(default=24, ge=1, le=168)):
+    """Read only persisted 2.4.30 timing metadata; no Twelve Data access."""
+    _paper_initialize()
+    cap=5000
+    cutoff=_paper_iso(_paper_now()-pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows=_paper_exec(conn,"""SELECT result_status,last_candles_json
+                FROM paper_scan_runs WHERE scanned_at_utc >= ?
+                ORDER BY scanned_at_utc DESC LIMIT ?""",(cutoff,cap+1)).fetchall()
+    return make_json_safe({"version":VERSION,"mode":"RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics":_v2430_timing_summary([dict(r) for r in rows[:cap]],hours,len(rows)>cap),
+        "twelvedata_budget":_td_quota_snapshot()})
+
+
 @app.get("/api/paper/m1-sync", dependencies=[Depends(_paper_auth)])
 def paper_m1_sync(hours: int = Query(default=24, ge=1, le=168)):
     """New paper-scanning alignment versus candle freshness; no source calls."""
@@ -7560,9 +7699,12 @@ def paper_health():
 
 
 @app.post("/api/paper/scan", dependencies=[Depends(_paper_auth)])
-def paper_scan(req: PaperScanRequest):
+def paper_scan(req: PaperScanRequest, request: Request):
     """DEMO observation only. Persist both fresh WAIT and stale scan diagnostics."""
     v2428_scan_received_at_utc = _paper_now()
+    v2430_receipt_utc = getattr(request.state, "v2430_received_utc", v2428_scan_received_at_utc)
+    v2430_receipt_perf_ns = getattr(request.state, "v2430_received_perf_ns", None)
+    v2430_lock_audit = {}
     _paper_initialize()
     pair = req.pair.strip().upper()
     timeframe = req.timeframe.strip()
@@ -7576,7 +7718,8 @@ def paper_scan(req: PaperScanRequest):
     start_sync_audit = _v2429_m1_boundary_sync()
     try:
         signal_data = _execute_live_scan(
-            SignalRequest(pair=pair, timeframe=timeframe), shadow_capture=True
+            SignalRequest(pair=pair, timeframe=timeframe), shadow_capture=True,
+            audit=v2430_lock_audit,
         )
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
@@ -7587,7 +7730,10 @@ def paper_scan(req: PaperScanRequest):
             m1_diagnostics = detail.get("m1_diagnostics") or {}
             rejected_snapshot = _td_quota_snapshot()
             rejected_timing = {
-                "live_pipeline": {"m1_scan_start_sync_v2429": start_sync_audit},
+                "live_pipeline": {"m1_scan_start_sync_v2429": start_sync_audit,
+                                  "request_timing_audit_v2430": _v2430_timing_audit(
+                                      v2430_receipt_utc, v2430_receipt_perf_ns,
+                                      start_sync_audit, v2430_lock_audit)},
                 "forward5_observation": _v2428_rejected_scan(v2428_scan_received_at_utc, status),
                 "candles": {"1min": m1_diagnostics} if m1_diagnostics else {},
                 "rate_limit_audit": {
@@ -7622,6 +7768,10 @@ def paper_scan(req: PaperScanRequest):
     timing["decision_audit"] = _live_decision_audit(signal_data)
     timing["live_pipeline"] = dict(signal_data.get("live_pipeline") or {})
     timing["live_pipeline"]["m1_scan_start_sync_v2429"] = start_sync_audit
+    timing["live_pipeline"]["request_timing_audit_v2430"] = _v2430_timing_audit(
+        v2430_receipt_utc, v2430_receipt_perf_ns,
+        start_sync_audit, v2430_lock_audit, m1_candle_open=signal_data.get("candle_time"),
+    )
     candle_open = _paper_time(signal_data["candle_time"])
     available_at = candle_open + TIMEFRAMES["1min"]
     observed_at = _paper_now()  # repeat the safety check after get_signal returns
