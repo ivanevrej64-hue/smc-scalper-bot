@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.33"
+VERSION = "2.4.34"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6645,6 +6645,12 @@ def api_health():
         "v2433_paper_preflight_enabled": PAPER_LATE_REQUEST_SKIP_ENABLED,
         "v2433_preflight_report_endpoint": "/api/paper/deadline-audit",
         "v2433_no_extra_provider_calls": True,
+        "v2434_joint_m15_m1_five_research_endpoint": "/api/backtest/research/joint-m15-m1-5",
+        "v2434_reference_expiry_minutes": 5,
+        "v2434_cron_slot_minutes": 5,
+        "v2434_manual_only_no_execution": True,
+        "v2434_live_paper_and_cron_unchanged": True,
+        "v2434_extra_twelvedata_credits_per_paper_scan": 0,
         "v2432_stale_cause_audit_enabled": True,
         "v2432_no_extra_twelvedata_calls": True,
         "v2432_live_scoring_and_safety_unchanged": True,
@@ -8505,6 +8511,321 @@ def paper_export_csv():
     return Response(content="\ufeff"+data.getvalue(),media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition":"attachment; filename=smc_paper_trades.csv",
                              "Cache-Control":"no-store"})
+
+
+
+# ==================================================
+# v2.4.34 — ISOLATED M15 x M1 JOINT RESEARCH, EXACT 5-MIN PROXY
+# ==================================================
+# No calls from /api/signal or /api/paper/scan, no new cron work.
+# One MANUAL private request can fetch four OHLC histories (each billed);
+# source returns candle-open timestamps, each timeframe is sliced by CLOSED
+# time before making a decision. Never modify the original H1/M15/M5/M1
+# functions, the live filters, the paper flow, or the provider retry budget.
+
+V2434_VARIANTS = (
+    "baseline_m1_4_m15_bos",
+    "m1_three_only",
+    "m15_safe_m1_four",
+    "m15_h1_aligned_m1_four",
+    "joint_m15_safe_m1_three",
+    "joint_m15_h1_m1_three",
+    "m5_ema_control",
+    "m5_ema_plus_m1_three",
+    "m5_ema_plus_m15_safe",
+    "m5_ema_plus_joint_m15_safe_m1_three",
+)
+V2434_VARIANT_IMPL = {
+    "baseline_m1_4_m15_bos": "baseline_2422",
+    "m1_three_only": "m1_three_candle_only",
+    "m15_safe_m1_four": "m15_structure_safe_only",
+    "m15_h1_aligned_m1_four": "m15_structure_h1_aligned_only",
+    "joint_m15_safe_m1_three": "m1_three_plus_m15_safe",
+    "joint_m15_h1_m1_three": "m1_three_plus_m15_h1_aligned",
+    "m5_ema_control": "m5_ema_control",
+    "m5_ema_plus_m1_three": "m5_ema_plus_m1_three",
+    "m5_ema_plus_m15_safe": "m5_ema_plus_m15_safe",
+    "m5_ema_plus_joint_m15_safe_m1_three": "m5_ema_plus_m1_three_plus_m15_safe",
+}
+
+
+class V2434JointResearchRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: str = Field(default="regular_forex")
+    # The actual user cron is 00,05,10... UTC, not the 10-minute proxy
+    # used by older research routes. Offset allows alternate 5-minute slots.
+    cron_utc_minute_offset: int = Field(default=0, ge=0, le=4)
+    cooldown_minutes: int = Field(default=5, ge=0, le=30)
+    # By default compare only theoretical 5min cron slots. all_m1 is a
+    # diagnostic sensitivity study, NOT claimed to be the live schedule.
+    sampling: str = Field(default="cron5")
+
+
+def _v2434_joint_components(parts):
+    """Mutually exclusive M15/M1 alignment states for the same closed bars."""
+    m15 = parts["M15"]["signal"]
+    m1 = parts["M1"]["signal"]
+    if m15 == "WAIT" and m1 == "WAIT":
+        category = "both_wait"
+    elif m15 == "WAIT":
+        category = "m15_wait_m1_active"
+    elif m1 == "WAIT":
+        category = "m15_active_m1_wait"
+    elif m15 == m1:
+        category = "same_direction"
+    else:
+        category = "direction_conflict"
+    return {
+        "category": category,
+        "joint_direction": m15 if category == "same_direction" else None,
+        "joint_h1_agreement": bool(category == "same_direction" and parts["H1"]["signal"] == m15),
+        "joint_h1_m5_agreement": bool(category == "same_direction" and
+            parts["H1"]["signal"] == m15 and parts["M5"]["signal"] == m15),
+    }
+
+
+def _v2434_empty_stat():
+    return {
+        "stage_counts": _new_funnel_counts(),
+        "joint_m15_m1": {k: 0 for k in (
+            "both_wait", "m15_wait_m1_active", "m15_active_m1_wait",
+            "same_direction", "direction_conflict",
+        )},
+        "joint_h1_agreement": 0,
+        "joint_h1_m5_agreement": 0,
+        "m15_fallbacks_applied": 0,
+        "m1_changes_vs_baseline": 0,
+        "m15_changes_vs_baseline": 0,
+        "m5_changes_vs_baseline": 0,
+        "final_changes_vs_baseline": 0,
+        "signal_directions": {"CALL": 0, "PUT": 0, "WAIT": 0},
+        "events": [],
+    }
+
+
+def _v2434_guard_variant(base_parts, parts, features):
+    """Prevent re-enabling invalidated breaks or altering control components."""
+    if parts["H1"] != base_parts["H1"]:
+        raise HTTPException(status_code=502, detail="RESEARCH_H1_CHANGED")
+    if "M5_EMA" not in features and parts["M5"] != base_parts["M5"]:
+        raise HTTPException(status_code=502, detail="RESEARCH_M5_CHANGED_WITHOUT_CONTROL")
+    if "M1_3" not in features and parts["M1"] != base_parts["M1"]:
+        raise HTTPException(status_code=502, detail="RESEARCH_M1_CHANGED_WITHOUT_VARIANT")
+    if not ({"M15_SAFE", "M15_H1"} & set(features)) and parts["M15"] != base_parts["M15"]:
+        raise HTTPException(status_code=502, detail="RESEARCH_M15_CHANGED_WITHOUT_VARIANT")
+    if (base_parts["M15"].get("diagnostic_reason_code") == "BREAK_INVALIDATED_BY_CLOSE"
+            and base_parts["M15"]["signal"] == "WAIT"
+            and parts["M15"]["signal"] != "WAIT"):
+        raise HTTPException(status_code=502, detail="RESEARCH_INVALIDATED_M15_REENABLED")
+    if (base_parts["M15"]["signal"] != "WAIT"
+            and parts["M15"]["signal"] != base_parts["M15"]["signal"]):
+        raise HTTPException(status_code=502, detail="RESEARCH_CONFIRMED_M15_OVERWRITTEN")
+    if (base_parts["M1"]["signal"] != "WAIT"
+            and parts["M1"]["signal"] != base_parts["M1"]["signal"]):
+        raise HTTPException(status_code=502, detail="RESEARCH_CONFIRMED_M1_OVERWRITTEN")
+
+
+def run_v2434_joint_m15_m1_five(pair="EUR/USD", candle_count=2000,
+                                 market_mode="regular_forex", cron_offset=0,
+                                 cooldown=5, sampling="cron5", history_override=None):
+    """Manual, non-executable paired study on the SAME 4 historical series.
+
+    No forward source bar influences any generated entry. Price settlement is
+    computed afterwards using the exact M1 candle close 5 minutes later.
+    This is NOT a real broker entry or a historical replay of cron latency.
+    """
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    if market_mode not in ("regular_forex", "all_data"):
+        raise HTTPException(status_code=400, detail="Invalid market_mode")
+    if not (1000 <= int(candle_count) <= BACKTEST_CANDLE_LIMIT):
+        raise HTTPException(status_code=400, detail="candles must be 1000..5000")
+    if not (0 <= cron_offset <= 4 and 0 <= cooldown <= 30):
+        raise HTTPException(status_code=400, detail="Invalid cron slot or cooldown")
+    if sampling not in ("cron5", "all_m1"):
+        raise HTTPException(status_code=400, detail="sampling must be cron5 or all_m1")
+
+    raw = history_override if history_override is not None else {
+        tf: get_market_data(pair, tf, outputsize=candle_count)
+        for tf in ANALYSIS_TIMEFRAMES
+    }
+    for tf in ANALYSIS_TIMEFRAMES:
+        if tf not in raw or not isinstance(raw[tf].index, pd.DatetimeIndex):
+            raise HTTPException(status_code=422, detail=f"Missing datetime history: {tf}")
+    history = {
+        tf: (_regular_forex_filter(raw[tf], tf) if market_mode == "regular_forex"
+             else raw[tf].copy()) for tf in ANALYSIS_TIMEFRAMES
+    }
+    for tf, df in history.items():
+        if df.empty:
+            raise HTTPException(status_code=422, detail=f"Empty history: {tf}")
+        if (df.index.tz is None or not df.index.is_monotonic_increasing
+                or not df.index.is_unique):
+            raise HTTPException(status_code=422, detail=f"Malformed history index: {tf}")
+    m1 = history["1min"]
+    if len(m1) < 1000:
+        raise HTTPException(status_code=422, detail="At least 1000 M1 candles required")
+
+    stats = {name: _v2434_empty_stat() for name in V2434_VARIANTS}
+    counters = {"eligible_slot_candles": 0, "evaluated": 0,
+                "skipped_insufficient_history": 0, "skipped_m1_gap": 0}
+    evaluated_times = []
+    for i, (open_at, candle) in enumerate(m1.iterrows()):
+        at = open_at + TIMEFRAMES["1min"]
+        if sampling == "cron5" and at.minute % 5 != cron_offset:
+            continue
+        counters["eligible_slot_candles"] += 1
+        windows = {
+            tf: _closed_candle_slice(history[tf], tf, at, max_rows=CANDLE_LIMIT)
+            for tf in ANALYSIS_TIMEFRAMES
+        }
+        if any(len(windows[tf]) < 60 for tf in ANALYSIS_TIMEFRAMES):
+            counters["skipped_insufficient_history"] += 1
+            continue
+        if windows["1min"].index[-1] != open_at:
+            counters["skipped_m1_gap"] += 1
+            continue
+        if any(windows[tf].index[-1] + TIMEFRAMES[tf] > at
+               for tf in ANALYSIS_TIMEFRAMES):
+            raise HTTPException(status_code=502, detail="RESEARCH_LOOKAHEAD_BLOCKED")
+        base = analyze_multi_timeframe(windows, include_m5_diagnostics=False)
+        parts_base = base["analysis"]
+        direction_base, score_base = _research_decision(parts_base)
+        if (direction_base != base["signal"] or score_base != {
+                "CALL": base["score"]["CALL"], "PUT": base["score"]["PUT"]}):
+            raise HTTPException(status_code=502, detail="RESEARCH_BASELINE_MISMATCH")
+        counters["evaluated"] += 1
+        evaluated_times.append(at)
+        for name in V2434_VARIANTS:
+            old_name = V2434_VARIANT_IMPL[name]
+            features = M1_M15_RESEARCH_COMPONENTS[old_name]
+            parts = (parts_base if name == "baseline_m1_4_m15_bos" else
+                     _m1_m15_research_parts(parts_base, windows, old_name))
+            _v2434_guard_variant(parts_base, parts, features)
+            direction, scores = _research_decision(parts)
+            row = stats[name]
+            if direction != direction_base:
+                row["final_changes_vs_baseline"] += 1
+            for key, tf in (("m1_changes_vs_baseline", "M1"),
+                            ("m15_changes_vs_baseline", "M15"),
+                            ("m5_changes_vs_baseline", "M5")):
+                if parts[tf]["signal"] != parts_base[tf]["signal"]:
+                    row[key] += 1
+            if parts["M15"].get("research_only"):
+                row["m15_fallbacks_applied"] += 1
+            joint = _v2434_joint_components(parts)
+            row["joint_m15_m1"][joint["category"]] += 1
+            row["joint_h1_agreement"] += int(joint["joint_h1_agreement"])
+            row["joint_h1_m5_agreement"] += int(joint["joint_h1_m5_agreement"])
+            row["stage_counts"][_classify_evaluation_stage({
+                "analysis": parts, "signal": direction,
+            })] += 1
+            row["signal_directions"][direction] += 1
+            if direction in ("CALL", "PUT"):
+                row["events"].append({
+                    "entry_time": at,
+                    "entry_price": float(candle["close"]),
+                    "signal": direction,
+                    "scores": scores,
+                })
+
+    # A fixed chronological 70/30 split, for DESCRIPTION only; the model
+    # variants are not trained on the first half. No future bars affect entry.
+    cut = int(len(evaluated_times) * 0.7)
+    split_at = evaluated_times[cut] if cut < len(evaluated_times) else None
+    baseline_events = stats["baseline_m1_4_m15_bos"]["events"]
+    results = {}
+    for name, row in stats.items():
+        events = row["events"]
+        spaced = _v2426_cooldown_events(events, cooldown)
+        added = _research_event_difference(events, baseline_events)
+        early = [e for e in spaced if split_at is None or e["entry_time"] < split_at]
+        late = [e for e in spaced if split_at is not None and e["entry_time"] >= split_at]
+        results[name] = {
+            "experimental_components": list(M1_M15_RESEARCH_COMPONENTS[V2434_VARIANT_IMPL[name]]),
+            "m1_previous_closed_bars": 3 if "M1_3" in M1_M15_RESEARCH_COMPONENTS[V2434_VARIANT_IMPL[name]] else 4,
+            "signal_counts": row["signal_directions"],
+            "joint_m15_m1": row["joint_m15_m1"],
+            "joint_h1_agreement": row["joint_h1_agreement"],
+            "joint_h1_m5_agreement": row["joint_h1_m5_agreement"],
+            "m15_safe_fallbacks": row["m15_fallbacks_applied"],
+            "m15_direction_changes": row["m15_changes_vs_baseline"],
+            "m1_direction_changes": row["m1_changes_vs_baseline"],
+            "m5_direction_changes": row["m5_changes_vs_baseline"],
+            "final_direction_changes_vs_baseline": row["final_changes_vs_baseline"],
+            "stage_counts": row["stage_counts"],
+            "candidate_signals": len(events),
+            "candidate_signals_after_cooldown": len(spaced),
+            "incremental_candidates_vs_baseline": len(added),
+            "five_minute_reference_all_candidates": _research_settlement(
+                events, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "five_minute_reference_cooldown": _research_settlement(
+                spaced, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "five_minute_reference_incremental_vs_baseline": _research_settlement(
+                added, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "early_70pct_cooldown_reference": _research_settlement(
+                early, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "late_30pct_cooldown_reference": _research_settlement(
+                late, m1, pair, cron_offset, cooldown, expiry_minutes=5),
+            "low_candidate_sample_under_30": len(spaced) < 30,
+        }
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "pair": pair,
+        "market_mode": market_mode,
+        "sampling": sampling,
+        "cron_slot_spacing_minutes": 5,
+        "cron_slot_minute_offset_utc": cron_offset,
+        "cooldown_minutes": cooldown,
+        "reference_expiry_minutes": 5,
+        "source_history_requests_if_manually_invoked": 4 if history_override is None else 0,
+        "extra_twelvedata_calls_on_automatic_paper_scans": 0,
+        "available_candles": {tf: len(history[tf]) for tf in ANALYSIS_TIMEFRAMES},
+        **counters,
+        "no_future_candles_in_decision": True,
+        "same_source_history_for_all_variants": True,
+        "baseline_rechecked_at_each_evaluation": True,
+        "m15_invalidated_break_never_reenabled": True,
+        "min_score_unchanged": MIN_SCORE,
+        "live_signal_and_paper_scan_unchanged": True,
+        "chronological_late_30pct_starts_at_utc": split_at.isoformat() if split_at is not None else None,
+        "variants": results,
+        "warnings": [
+            "This is manual HISTORICAL counterfactual research, not live signals or broker fills.",
+            "5min outcomes use closed M1 at decision as entry PROXY and EXACT 5min-later close as exit PROXY.",
+            "Historical M1 bars cannot reproduce TwelveData freshness, cron lag, 3s safety or actual broker prices.",
+            "Five-minute slot sampling only approximates configured UTC cron grid; does not confirm provider availability.",
+            "The early/late 70/30 split is descriptive, NOT a prospectively validated out-of-sample test.",
+            "Results from repeated consecutive bars are dependent; 30+ events alone do not prove profitability.",
+            "M15 safe fallback is not a confirmed BOS/CHoCH and is NEVER promoted after invalidated break.",
+            "M5 EMA variants are diagnostic controls, not production strategy changes.",
+            "One manual run requests four TwelveData histories and shares the existing credit limiter and scan lock.",
+            "No cron changes, no paper database writes, no broker execution, and no modified production thresholds.",
+        ],
+    })
+
+
+@app.post("/api/backtest/research/joint-m15-m1-5", dependencies=[Depends(_paper_auth)])
+def v2434_joint_m15_m1_five_research(req: V2434JointResearchRequest):
+    """Authenticated manual-only study; same atomic lock/quota as legacy tests."""
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "Another scan or research run is already active",
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        return run_v2434_joint_m15_m1_five(
+            pair=req.pair.strip().upper(), candle_count=req.candles,
+            market_mode=req.market_mode,
+            cron_offset=req.cron_utc_minute_offset,
+            cooldown=req.cooldown_minutes,
+            sampling=req.sampling,
+        )
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
 
 
 # ==================================================
