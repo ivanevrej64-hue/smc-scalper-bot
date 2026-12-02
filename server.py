@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.32"
+VERSION = "2.4.33"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -97,6 +97,12 @@ M1_RETRY_SAFETY_MARGIN_SECONDS = 3.0
 M1_BOUNDARY_SYNC_ENABLED = os.getenv("M1_BOUNDARY_SYNC_ENABLED", "true").lower() in ("1", "true", "yes")
 M1_BOUNDARY_SYNC_EXTRA_SECONDS = 0.35
 M1_BOUNDARY_SYNC_MAX_WAIT_SECONDS = 3.5
+
+# v2.4.33: paper-only impossible-deadline short circuit. A candle that
+# opened in the preceding minute cannot be <=30s old after second 30 of
+# the current minute. NO provider calls are necessary for such paper scans.
+# It does not alter the public signal endpoint or candle/age gates.
+PAPER_LATE_REQUEST_SKIP_ENABLED = True
 
 MIN_SCORE = 70
 MIN_M5_SCORE_EDGE = 10
@@ -6636,6 +6642,9 @@ def api_health():
         "v2431_no_extra_twelvedata_calls": True,
         "v2431_live_scoring_and_safety_unchanged": True,
         "v2432_stale_cause_report_endpoint": "/api/paper/stale-causes",
+        "v2433_paper_preflight_enabled": PAPER_LATE_REQUEST_SKIP_ENABLED,
+        "v2433_preflight_report_endpoint": "/api/paper/deadline-audit",
+        "v2433_no_extra_provider_calls": True,
         "v2432_stale_cause_audit_enabled": True,
         "v2432_no_extra_twelvedata_calls": True,
         "v2432_live_scoring_and_safety_unchanged": True,
@@ -7999,6 +8008,91 @@ def paper_health():
             "mode": "DEMO_ONLY", "scan_monitoring": True}
 
 
+# ==================================================
+# v2.4.33 — avoid credits for paper requests already beyond the deadline
+# ==================================================
+
+def _v2433_preflight(received_utc):
+    """No-lookahead necessary condition for a <=30s-old CLOSED M1.
+
+    The most recently closed M1 ends on the current minute boundary.
+    When the received request is >=30 seconds into that minute, any
+    already-closed candle will be at least that old at the decision gate.
+    No provider data is inspected and no future candle can be used.
+    """
+    received = pd.Timestamp(received_utc)
+    if received.tzinfo is None:
+        received = received.tz_localize("UTC")
+    else:
+        received = received.tz_convert("UTC")
+    second = (received - received.floor("min")).total_seconds()
+    late = second >= PAPER_MAX_SIGNAL_AGE_SECONDS
+    return {
+        "schema": "paper_preflight_v2433",
+        "request_received_utc": received.isoformat(),
+        "seconds_after_minute_boundary": round(second, 3),
+        "max_age_seconds": PAPER_MAX_SIGNAL_AGE_SECONDS,
+        "impossible_fresh_m1_at_receipt": bool(late),
+        "enabled": bool(PAPER_LATE_REQUEST_SKIP_ENABLED),
+        "decision": "SKIP_NO_PROVIDER_CALLS" if late and PAPER_LATE_REQUEST_SKIP_ENABLED else "PROCEED",
+        "no_extra_twelvedata_credits": True,
+    }
+
+
+def _v2433_deadline_summary(rows, hours, truncated=False):
+    from collections import Counter
+    c = Counter()
+    examples = []
+    for row in rows:
+        payload = _paper_parse_diagnostic_payload(row.get("last_candles_json"))
+        pipeline = payload.get("_v2419_live_pipeline") or {}
+        audit = pipeline.get("paper_preflight_v2433") if isinstance(pipeline, dict) else None
+        if not isinstance(audit, dict):
+            c["legacy"] += 1
+            continue
+        c["audited"] += 1
+        c[str(audit.get("decision") or "UNKNOWN")] += 1
+        c["status:" + str(row.get("result_status") or "UNKNOWN")] += 1
+        if len(examples) < 12:
+            examples.append({
+                "receipt_utc": audit.get("request_received_utc"),
+                "second": audit.get("seconds_after_minute_boundary"),
+                "preflight_decision": audit.get("decision"),
+                "scan_status": row.get("result_status"),
+            })
+    return {
+        "version": VERSION,
+        "window_hours": hours,
+        "scans_examined": len(rows),
+        "v2433_audited_scans": c["audited"],
+        "older_without_v2433_audit": c["legacy"],
+        "skipped_before_provider_calls": c["SKIP_NO_PROVIDER_CALLS"],
+        "proceeded_to_existing_pipeline": c["PROCEED"],
+        "scan_status_counts": {k[7:]: v for k, v in c.items() if k.startswith("status:")},
+        "recent_examples": examples,
+        "truncated_to_safety_limit": bool(truncated),
+        "added_twelvedata_calls": 0,
+        "note": "Only paper scans are affected. A preflight skip does not fetch candles or infer broker fills. It saves API credits but cannot fix cron delivery or provider data freshness.",
+    }
+
+
+@app.get("/api/paper/deadline-audit", dependencies=[Depends(_paper_auth)])
+def paper_deadline_audit(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only report of v2.4.33 safe preflight decisions."""
+    _paper_initialize()
+    cap = 5000
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """SELECT result_status, last_candles_json
+            FROM paper_scan_runs WHERE scanned_at_utc >= ?
+            ORDER BY scanned_at_utc DESC LIMIT ?""", (cutoff, cap + 1)).fetchall()
+    return make_json_safe({
+        "version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics": _v2433_deadline_summary([dict(r) for r in rows[:cap]], hours, len(rows) > cap),
+        "twelvedata_budget": _td_quota_snapshot(),
+    })
+
+
 @app.post("/api/paper/scan", dependencies=[Depends(_paper_auth)])
 def paper_scan(req: PaperScanRequest, request: Request):
     """DEMO observation only. Persist both fresh WAIT and stale scan diagnostics."""
@@ -8013,6 +8107,25 @@ def paper_scan(req: PaperScanRequest, request: Request):
         raise HTTPException(status_code=400, detail="Unsupported Forex pair")
     if timeframe not in ("1min", "5min"):
         raise HTTPException(status_code=400, detail="Paper test supports 1min and 5min expiry")
+
+    # The request was authenticated, and its immutable ingress timestamp was
+    # captured by FastAPI middleware before this handler began. At second >=30
+    # no already closed M1 can meet the existing <=30 second paper deadline.
+    v2433_preflight = _v2433_preflight(v2430_receipt_utc)
+    if v2433_preflight["decision"] == "SKIP_NO_PROVIDER_CALLS":
+        v2433_audit_pipeline = {
+            "paper_preflight_v2433": v2433_preflight,
+            "m1_scan_start_sync_v2429": {"status": "SKIPPED_BEFORE_SYNC"},
+        }
+        return _paper_record_scan_result(pair, timeframe, {
+            "status": "STALE_SKIPPED", "stored": False, "pair": pair,
+            "reason": "HTTP request arrived after M1 30-second paper freshness deadline",
+            "strategy_version": VERSION,
+            "preflight_decision": "SKIP_NO_PROVIDER_CALLS",
+        }, reason="PAPER_PREFLIGHT_DEADLINE_EXPIRED", timing={
+            "status": "STALE", "reason": "PAPER_PREFLIGHT_DEADLINE_EXPIRED",
+            "live_pipeline": v2433_audit_pipeline,
+        })
 
     # v2.4.29: a bounded wait BEFORE the unchanged live scan fixes the
     # initial shared no-look-ahead snapshot timestamp. Paper endpoint only.
@@ -8032,6 +8145,7 @@ def paper_scan(req: PaperScanRequest, request: Request):
             rejected_snapshot = _td_quota_snapshot()
             rejected_timing = {
                 "live_pipeline": {"m1_scan_start_sync_v2429": start_sync_audit,
+                                  "paper_preflight_v2433": v2433_preflight,
                                   "request_timing_audit_v2430": _v2430_timing_audit(
                                       v2430_receipt_utc, v2430_receipt_perf_ns,
                                       start_sync_audit, v2430_lock_audit)},
@@ -8077,6 +8191,7 @@ def paper_scan(req: PaperScanRequest, request: Request):
     timing["decision_audit"] = _live_decision_audit(signal_data)
     timing["live_pipeline"] = dict(signal_data.get("live_pipeline") or {})
     timing["live_pipeline"]["m1_scan_start_sync_v2429"] = start_sync_audit
+    timing["live_pipeline"]["paper_preflight_v2433"] = v2433_preflight
     timing["live_pipeline"]["request_timing_audit_v2430"] = _v2430_timing_audit(
         v2430_receipt_utc, v2430_receipt_perf_ns,
         start_sync_audit, v2430_lock_audit, m1_candle_open=signal_data.get("candle_time"),
