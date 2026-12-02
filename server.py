@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.31"
+VERSION = "2.4.32"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6635,6 +6635,10 @@ def api_health():
         "v2431_source_audit_endpoint": "/api/paper/source-audit",
         "v2431_no_extra_twelvedata_calls": True,
         "v2431_live_scoring_and_safety_unchanged": True,
+        "v2432_stale_cause_report_endpoint": "/api/paper/stale-causes",
+        "v2432_stale_cause_audit_enabled": True,
+        "v2432_no_extra_twelvedata_calls": True,
+        "v2432_live_scoring_and_safety_unchanged": True,
     }
 
 
@@ -7781,6 +7785,149 @@ def _v2431_source_summary(rows, hours, truncated=False):
     }
 
 
+# ==================================================
+# v2.4.32 — SECOND-GATE FRESHNESS CAUSE AUDIT, paper-only
+# ==================================================
+
+def _v2432_stale_cause(received_utc, timing, age_at_paper_gate,
+                       paper_observed_utc, result_status):
+    """Explain existing freshness decisions; does not change either gate.
+
+    Existing gate uses age_at_paper_gate, captured before optional shadow work.
+    A later diagnostic clock is never used to reject a signal retroactively.
+    """
+    pipe = timing.get("live_pipeline") or {}
+    source_audit = pipe.get("market_data_fetch_audit_v2431") or {}
+    fetches = source_audit.get("fetches") or []
+    m1 = [x for x in fetches if isinstance(x, dict) and x.get("interval") == "1min"]
+    latest = m1[-1] if m1 else {}
+    provider_diag = str(latest.get("diagnosis") or "UNKNOWN")
+    # NOTE: timing.signal_age_seconds gets overwritten by the PAPER gate;
+    # callers must pass a snapshot of the pre-paper freshness values.
+    first = timing.get("_v2432_first_gate_snapshot") or {}
+    first_status = str(first.get("status") or "UNKNOWN")
+    first_age = first.get("age_seconds")
+    age = float(age_at_paper_gate)
+    second_gate = ("PAPER_NOT_CLOSED" if age < 0 else
+                   "PAPER_AGE_OVER_30" if age > PAPER_MAX_SIGNAL_AGE_SECONDS else
+                   "PAPER_AGE_WITHIN_LIMIT")
+    if result_status == "STALE_SKIPPED":
+        if second_gate != "PAPER_AGE_WITHIN_LIMIT":
+            cause = second_gate
+        elif first_status != "FRESH":
+            cause = "ANALYSIS_GATE_" + first_status
+        else:
+            cause = "UNCLASSIFIED_STALE_GUARD"
+    else:
+        cause = "NOT_STALE_SKIPPED"
+    try:
+        receipt = pd.Timestamp(received_utc).tz_convert("UTC")
+        available = pd.Timestamp(timing.get("signal_available_at_utc")).tz_convert("UTC")
+        age_receipt = round(float((receipt-available).total_seconds()), 3)
+    except (ValueError, TypeError, AttributeError):
+        age_receipt = None
+    try:
+        last_gate = pd.Timestamp(paper_observed_utc).tz_convert("UTC")
+        elapsed_from_receipt = round(float((last_gate - pd.Timestamp(received_utc).tz_convert("UTC")).total_seconds()), 3)
+    except (ValueError, TypeError, AttributeError):
+        elapsed_from_receipt = None
+    return {
+        "schema": "stale_cause_audit_v2432", "result_status": result_status,
+        "primary_cause": cause, "analysis_gate_status": first_status,
+        "analysis_gate_age_seconds": first_age,
+        "paper_gate_check": second_gate,
+        "paper_gate_age_seconds": round(age, 3),
+        "paper_gate_observed_at_utc": str(paper_observed_utc),
+        "signal_age_at_http_receipt_seconds": age_receipt,
+        "receipt_to_paper_gate_seconds": elapsed_from_receipt,
+        "provider_last_attempt_diagnosis": provider_diag,
+        "provider_expected_m1_missing": provider_diag == "PROVIDER_HAS_NOT_RETURNED_EXPECTED_BAR",
+        "provider_expected_m1_available": provider_diag == "EXPECTED_CLOSED_BAR_AVAILABLE",
+        "m1_attempts": len(m1), "max_allowed_age_seconds": PAPER_MAX_SIGNAL_AGE_SECONDS,
+        "provider_is_context_not_always_direct_rejection_cause": True,
+        "no_extra_twelvedata_calls": True,
+        "does_not_change_original_freshness_gate": True,
+    }
+
+
+def _v2432_stale_causes_summary(rows, hours, truncated=False):
+    from collections import Counter
+    c = Counter()
+    examples = []
+    for row in rows:
+        payload = _paper_parse_diagnostic_payload(row.get("last_candles_json"))
+        pipe = payload.get("_v2419_live_pipeline") or {}
+        audit = pipe.get("stale_cause_audit_v2432") if isinstance(pipe, dict) else None
+        if not isinstance(audit, dict):
+            c["older_without_v2432_audit"] += 1
+            continue
+        c["v2432_audited_scans"] += 1
+        status = str(row.get("result_status") or "UNKNOWN")
+        c["status:" + status] += 1
+        slot_offset = (pipe.get("request_timing_audit_v2430") or {}).get("seconds_after_inferred_5min_slot")
+        if isinstance(slot_offset, (int, float)):
+            bucket = ("00_to_30_seconds" if slot_offset <= 30 else
+                      "30_to_60_seconds" if slot_offset < 60 else "off_slot_60_to_300_seconds")
+        else:
+            bucket = "unknown_slot_offset"
+        c["slot:" + bucket] += 1
+        primary = str(audit.get("primary_cause") or "UNKNOWN")
+        if status == "STALE_SKIPPED":
+            c["cause:" + primary] += 1
+            c["provider:" + str(audit.get("provider_last_attempt_diagnosis") or "UNKNOWN")] += 1
+            if audit.get("provider_expected_m1_available"):
+                c["stale_despite_expected_m1_available"] += 1
+            if audit.get("provider_expected_m1_missing"):
+                c["stale_with_expected_m1_missing"] += 1
+        if len(examples) < 15:
+            examples.append({
+                "receipt_utc": (pipe.get("request_timing_audit_v2430") or {}).get("http_application_received_at_utc"),
+                "slot_offset_seconds": slot_offset,
+                "scan_status": status, "primary_cause": primary,
+                "age_at_http_receipt_seconds": audit.get("signal_age_at_http_receipt_seconds"),
+                "age_at_analysis_gate_seconds": audit.get("analysis_gate_age_seconds"),
+                "age_at_paper_gate_seconds": audit.get("paper_gate_age_seconds"),
+                "paper_gate_check": audit.get("paper_gate_check"),
+                "provider_last_attempt_diagnosis": audit.get("provider_last_attempt_diagnosis"),
+                "receipt_to_paper_gate_seconds": audit.get("receipt_to_paper_gate_seconds"),
+            })
+    return {
+        "version": VERSION, "window_hours": hours, "scans_examined": len(rows),
+        "v2432_audited_scans": c["v2432_audited_scans"],
+        "older_without_v2432_audit": c["older_without_v2432_audit"],
+        "scan_status_counts": {k[7:]:v for k,v in c.items() if k.startswith("status:")},
+        "receipt_slot_buckets": {k[5:]:v for k,v in c.items() if k.startswith("slot:")},
+        "stale_primary_causes": {k[6:]:v for k,v in c.items() if k.startswith("cause:")},
+        "provider_diagnoses_for_stale_scans": {k[9:]:v for k,v in c.items() if k.startswith("provider:")},
+        "stale_despite_expected_m1_available": c["stale_despite_expected_m1_available"],
+        "stale_with_expected_m1_missing": c["stale_with_expected_m1_missing"],
+        "recent_examples": examples,
+        "truncated_to_safety_limit": bool(truncated),
+        "additional_twelvedata_credits": 0,
+        "notes": [
+            "Paper decision uses original second-gate clock, not diagnostic clock.",
+            "Primary cause names the existing guard; provider diagnosis is correlated context.",
+            "Age at HTTP receipt is inferred against the selected candle close and is not a tradable quote.",
+            "No broker execution or retroactive signals; older scans have no v2.4.32 audit.",
+        ],
+    }
+
+
+@app.get("/api/paper/stale-causes", dependencies=[Depends(_paper_auth)])
+def paper_stale_causes(hours: int = Query(default=24, ge=1, le=168)):
+    """Read-only breakdown of actual post-scan freshness guard decisions."""
+    _paper_initialize()
+    cap = 5000
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        rows = _paper_exec(conn, """SELECT result_status, last_candles_json
+            FROM paper_scan_runs WHERE scanned_at_utc >= ?
+            ORDER BY scanned_at_utc DESC LIMIT ?""", (cutoff, cap + 1)).fetchall()
+    return make_json_safe({"version": VERSION, "mode": "RESEARCH_SHADOW_ONLY_NO_EXECUTION",
+        "statistics": _v2432_stale_causes_summary([dict(r) for r in rows[:cap]], hours, len(rows) > cap),
+        "twelvedata_budget": _td_quota_snapshot()})
+
+
 @app.get("/api/paper/source-audit", dependencies=[Depends(_paper_auth)])
 def paper_source_audit(hours: int = Query(default=24, ge=1, le=168)):
     """Read-only, historical source timestamps and latency; zero provider calls."""
@@ -7920,6 +8067,11 @@ def paper_scan(req: PaperScanRequest, request: Request):
     combo_shadow_observation = signal_data.pop("_paper_combo_shadow_observation", None)
     shadow_closed_m1 = signal_data.pop("_paper_shadow_closed_m1", None)
     timing = dict(signal_data["freshness"])
+    v2432_initial_freshness = {
+        "status": timing.get("status"),
+        "age_seconds": timing.get("signal_age_seconds"),
+        "observed_at_utc": timing.get("observed_at_utc"),
+    }
     # Capture raw decision even if paper execution later marks M1 stale.
     # Never count stale snapshots as actionable signals in summary.
     timing["decision_audit"] = _live_decision_audit(signal_data)
@@ -7980,6 +8132,19 @@ def paper_scan(req: PaperScanRequest, request: Request):
             "schema": V2428_FORWARD_SCHEMA, "status": "SHADOW_ERROR",
             "no_broker_price_or_execution": True,
         }
+
+    # v2.4.32 diagnostic only: classify the EXACT original second-gate result.
+    # Do not move the gate clock or change the guard predicate below.
+    v2432_stale = bool(age_seconds < 0 or age_seconds > PAPER_MAX_SIGNAL_AGE_SECONDS
+                       or timing["status"] != "FRESH")
+    v2432_status = "STALE_SKIPPED" if v2432_stale else (
+        "WAIT" if signal_data["signal"] not in ("CALL", "PUT") else "SIGNAL_OBSERVED")
+    v2432_audit_input = dict(timing)
+    v2432_audit_input["_v2432_first_gate_snapshot"] = v2432_initial_freshness
+    timing["live_pipeline"]["stale_cause_audit_v2432"] = _v2432_stale_cause(
+        v2430_receipt_utc, v2432_audit_input, age_seconds,
+        timing["observed_at_utc"], v2432_status,
+    )
 
     # This also applies to WAIT scans; otherwise the monitor hides stale data.
     if age_seconds < 0 or age_seconds > PAPER_MAX_SIGNAL_AGE_SECONDS or timing["status"] != "FRESH":
