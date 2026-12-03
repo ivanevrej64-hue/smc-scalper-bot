@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.39"
+VERSION = "2.4.40"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6684,6 +6684,13 @@ def api_health():
         "v2439_live_cron_strategy_unchanged": True,
         "v2439_observed_scheduler_send_verified": False,
         "v2439_paper_freshness_seconds_unchanged": PAPER_MAX_SIGNAL_AGE_SECONDS,
+        "v2440_timing_register_endpoint": "/api/backtest/research/timing-experiment/register",
+        "v2440_timing_report_endpoint": "/api/backtest/research/timing-experiment/report/{experiment_id}",
+        "v2440_pre_registered_four_day_abba": True,
+        "v2440_provider_calls": 0,
+        "v2440_trade_cron_retry_and_freshness_unchanged": True,
+        "v2440_scheduler_dispatch_not_verified": True,
+
         "v2438_cron_freshness_strategy_unchanged": True,
         "v2435_expiry_minutes": 5,
         "v2435_multi_pair_provider_calls": 0,
@@ -10818,3 +10825,323 @@ def v2439_m1_scheduler_recent(hours: int = Query(default=24,ge=1,le=168),
         'real_scheduler_send_verified':False,
         'changes_to_paper_scan_cron_signal_or_retry_rules':False,
     })
+# =============================================================
+# v2.4.40 — PROSPECTIVE CONTROLLED TIMING OBSERVATION
+# =============================================================
+# Append-only registration of four fixed UTC day blocks (A-B-B-A).
+# Study statistics are entirely passive over existing paper_scan_runs.
+# No changes to cron, trading decisions, signal freshness, retry rules,
+# provider budgets, broker execution, or five-minute research expiry.
+
+_V2440_BLOCK_PATTERN = ('BASELINE', 'EARLY', 'EARLY', 'BASELINE')
+_V2440_BLOCK_HOURS = 24
+_V2440_TOTAL_HOURS = 96
+_V2440_SLOT_SECONDS = 300
+_V2440_RECEIPT_MAX_OFFSET_SECONDS = 60  # not a freshness relaxation
+
+
+class V2440RegisterRequest(BaseModel):
+    pair: str = Field(default='EUR/USD')
+    start_utc: str = Field(..., description='Future Monday 00:00 UTC, e.g. 2026-12-07T00:00:00Z')
+    baseline_target_http_offset_seconds: int = Field(default=25, ge=15, le=28)
+    early_target_http_offset_seconds: int = Field(default=20, ge=10, le=26)
+
+
+def _v2440_validate_plan(req, now=None):
+    """Predeclare immutable A-B-B-A; no post-hoc schedule selection."""
+    pair = str(req.pair).strip().upper()
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(422, 'Unsupported Forex pair')
+    try:
+        start = pd.Timestamp(req.start_utc)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(422, 'start_utc must be a valid ISO-8601 timestamp') from exc
+    if pd.isna(start) or start.tzinfo is None:
+        raise HTTPException(422, 'start_utc must include timezone')
+    start = start.tz_convert('UTC')
+    if start.weekday() != 0 or start.hour != 0 or start.minute != 0 or start.second != 0 or start.microsecond != 0:
+        raise HTTPException(422, 'Experiment must start on Monday 00:00:00 UTC to avoid weekend contamination')
+    now = _paper_now() if now is None else pd.Timestamp(now).tz_convert('UTC')
+    if start < now + pd.Timedelta(hours=1):
+        raise HTTPException(422, 'Start must be at least one hour in the future at first registration')
+    if start > now + pd.Timedelta(days=90):
+        raise HTTPException(422, 'Start must be within the next 90 days')
+    base = req.baseline_target_http_offset_seconds
+    early = req.early_target_http_offset_seconds
+    if not (2 <= base - early <= 10):
+        raise HTTPException(422, 'EARLY target must be 2 to 10 seconds before BASELINE target')
+    return {'pair':pair,'start_utc':start.isoformat(),
+            'end_utc':(start+pd.Timedelta(hours=_V2440_TOTAL_HOURS)).isoformat(),
+            'baseline_target_http_offset_seconds':base,
+            'early_target_http_offset_seconds':early}
+
+
+def _v2440_init_storage():
+    """Creates only the separate experiment-plan table; leaves existing schemas intact."""
+    _paper_initialize()
+    with _paper_db() as conn:
+        _paper_exec(conn, '''CREATE TABLE IF NOT EXISTS paper_timing_experiments_v2440 (
+            experiment_id TEXT PRIMARY KEY,
+            pair TEXT NOT NULL,
+            start_utc TEXT NOT NULL,
+            end_utc TEXT NOT NULL,
+            baseline_target_http_offset_seconds INTEGER NOT NULL,
+            early_target_http_offset_seconds INTEGER NOT NULL,
+            registered_at_utc TEXT NOT NULL,
+            UNIQUE(pair, start_utc)
+        )''')
+
+
+def _v2440_register(req, *, now=None):
+    """Append-only, idempotent for identical plan; conflicts cannot rewrite the plan."""
+    now = _paper_now() if now is None else pd.Timestamp(now).tz_convert('UTC')
+    new = _v2440_validate_plan(req, now)
+    _v2440_init_storage()
+    with _paper_db() as conn:
+        row = _paper_exec(conn, '''SELECT * FROM paper_timing_experiments_v2440
+                                  WHERE pair=? AND start_utc=?''',
+                          (new['pair'],new['start_utc'])).fetchone()
+        if row is None:
+            _paper_exec(conn, '''INSERT INTO paper_timing_experiments_v2440
+                (experiment_id,pair,start_utc,end_utc,baseline_target_http_offset_seconds,
+                 early_target_http_offset_seconds,registered_at_utc)
+                VALUES (?,?,?,?,?,?,?) ON CONFLICT(pair,start_utc) DO NOTHING''',
+                (uuid.uuid4().hex,new['pair'],new['start_utc'],new['end_utc'],
+                 new['baseline_target_http_offset_seconds'],
+                 new['early_target_http_offset_seconds'],now.isoformat()))
+            row = _paper_exec(conn, '''SELECT * FROM paper_timing_experiments_v2440
+                                      WHERE pair=? AND start_utc=?''',
+                              (new['pair'],new['start_utc'])).fetchone()
+        saved = dict(row)
+    for key in new:
+        if saved[key] != new[key]:
+            raise HTTPException(409, 'Experiment already registered with different immutable parameters')
+    return saved
+
+
+def _v2440_fetch_plan(experiment_id):
+    if not isinstance(experiment_id,str) or len(experiment_id)!=32 or any(c not in '0123456789abcdef' for c in experiment_id):
+        raise HTTPException(422,'Invalid experiment_id')
+    _v2440_init_storage()
+    with _paper_db() as conn:
+        row = _paper_exec(conn, 'SELECT * FROM paper_timing_experiments_v2440 WHERE experiment_id=?',
+                          (experiment_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404,'No registered experiment with this ID')
+    return dict(row)
+
+
+def _v2440_blocks(plan):
+    start = pd.Timestamp(plan['start_utc']).tz_convert('UTC')
+    out=[]
+    for day,arm in enumerate(_V2440_BLOCK_PATTERN):
+        a = start+pd.Timedelta(days=day)
+        out.append({'block_index':day+1,'arm':arm,'date_utc':a.strftime('%Y-%m-%d'),
+                    'start_utc':a.isoformat(),'end_utc':(a+pd.Timedelta(days=1)).isoformat(),
+                    'target_http_receipt_offset_seconds': int(plan['baseline_target_http_offset_seconds']
+                        if arm=='BASELINE' else plan['early_target_http_offset_seconds']),
+                    'expected_five_minute_slots':288})
+    return out
+
+
+def _v2440_plan_public(plan):
+    return {
+        'version':VERSION,'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'experiment_id':plan['experiment_id'], 'registered_at_utc':plan['registered_at_utc'],
+        'pair':plan['pair'],'start_utc':plan['start_utc'],'end_utc':plan['end_utc'],
+        'sequence':'A-B-B-A','blocks':_v2440_blocks(plan),
+        'single_existing_cron_job_only':True,
+        'schedule_is_not_modified_by_this_api':True,
+        'must_change_external_cron_timing_manually_if_second_level_scheduling_is_supported':True,
+        'target_is_http_receipt_not_guaranteed_scheduler_send':True,
+        'additional_twelvedata_calls':0,
+        'reference_expiry_minutes':5,'m1_paper_freshness_guard_seconds':PAPER_MAX_SIGNAL_AGE_SECONDS,
+        'not_verified_causal_experiment':True,
+    }
+
+
+def _v2440_empty_arm(name):
+    return {'arm':name,'planned_slots_full_48h':576,'matured_slots':0,
+            'observed_distinct_slots':0,'missing_slots':0,'duplicate_receipts':0,
+            'observed_uninstrumented_slots':0,'status_counts':{},
+            'm1_expected_available_at_fetch':0,'m1_one_or_more_minutes_behind_at_fetch':0,
+            'm1_unknown_or_no_fetch':0,'m1_observed_fetch_denominator':0,
+            'm1_expected_available_at_fetch_pct':None,
+            'passed_paper_timing':0,'stale_paper_age':0,'preflight_late':0,
+            'rate_limited_or_busy':0,'receipt_offset_seconds':{'observations':0,'p50_seconds':None,'p90_seconds':None,'max_seconds':None},
+            'observed_slot_coverage_pct':None,'paper_timing_pass_per_planned_slot_pct':None,
+            'target_http_receipt_offset_seconds':None}
+
+
+def _v2440_report_from_rows(plan, rows, *, now=None, truncated=False):
+    """Compare assigned UTC day blocks on common 5-minute *planned slot* denominator.
+
+    Slot attribution is a proxy based on HTTP receipt; manual or delayed
+    requests cannot be authenticated as cron. Future slots are excluded.
+    """
+    now = _paper_now() if now is None else pd.Timestamp(now).tz_convert('UTC')
+    start, end = (pd.Timestamp(plan[k]).tz_convert('UTC') for k in ('start_utc','end_utc'))
+    blocks = _v2440_blocks(plan)
+    arms = {arm:_v2440_empty_arm(arm) for arm in ('BASELINE','EARLY')}
+    for arm in arms:
+        arms[arm]['target_http_receipt_offset_seconds'] = plan[
+            'baseline_target_http_offset_seconds' if arm=='BASELINE' else 'early_target_http_offset_seconds']
+    # A slot is mature one minute after the nominal boundary to avoid treating
+    # still-in-flight scans as absent. This DOES NOT affect the 30-second guard.
+    mature_before = min(now-pd.Timedelta(seconds=60),end)
+    per_slot={}
+    unavailable_receipts=0; off_cycle=0; outside_or_immature=0
+    for row in rows:
+        p = _v2439_scan_projection(row)
+        ts = _v2437_timestamp(p.get('http_receipt_observed_utc'))
+        if ts is None:
+            unavailable_receipts+=1
+            continue
+        if ts < start or ts >= end or ts.floor('5min') > mature_before:
+            outside_or_immature+=1
+            continue
+        slot=ts.floor('5min')
+        offset=(ts-slot).total_seconds()
+        if offset >= _V2440_RECEIPT_MAX_OFFSET_SECONDS:
+            off_cycle+=1
+            continue
+        index=int((slot-start).total_seconds()//86400)
+        if index not in (0,1,2,3):
+            outside_or_immature+=1
+            continue
+        key=slot.isoformat()
+        per_slot.setdefault(key,[]).append((ts,p,index,offset))
+    for b in blocks:
+        a=pd.Timestamp(b['start_utc'])
+        block_end=pd.Timestamp(b['end_utc'])
+        count=max(0,min(288,int((min(mature_before,block_end)-a).total_seconds()//300)+1))
+        # First 5-minute boundary eligible after 60s; end-exclusive.
+        if mature_before < a: count=0
+        if mature_before >= block_end: count=288
+        b['matured_slots']=count
+        arms[b['arm']]['matured_slots']+=count
+    offsets={'BASELINE':[],'EARLY':[]}
+    by_block={i+1:{'block_index':i+1,'arm':arm,'matured_slots':blocks[i]['matured_slots'],
+                    'observed_distinct_slots':0,'m1_expected_available_at_fetch':0,
+                    'paper_timing_pass':0,'missing_slots':0}
+             for i,arm in enumerate(_V2440_BLOCK_PATTERN)}
+    for values in per_slot.values():
+        values.sort(key=lambda t:t[0])
+        ts,p,index,offset=values[0]
+        arm_name=_V2440_BLOCK_PATTERN[index]
+        arm=arms[arm_name]; block=by_block[index+1]
+        arm['observed_distinct_slots']+=1; block['observed_distinct_slots']+=1
+        arm['duplicate_receipts']+=len(values)-1
+        offsets[arm_name].append(offset)
+        status=str(p.get('scan_status') or 'UNKNOWN')
+        arm['status_counts'][status]=arm['status_counts'].get(status,0)+1
+        if not p.get('has_v2437_evidence'):
+            arm['observed_uninstrumented_slots']+=1
+        ready=p.get('m1_readiness_at_observed_provider_fetch')
+        if ready=='EXPECTED_CLOSED_M1_OBSERVED_AT_FETCH':
+            arm['m1_expected_available_at_fetch']+=1
+            arm['m1_observed_fetch_denominator']+=1
+            block['m1_expected_available_at_fetch']+=1
+        elif ready in ('FILTERED_M1_ONE_MINUTE_BEHIND','FILTERED_M1_MORE_THAN_ONE_MINUTE_BEHIND'):
+            arm['m1_one_or_more_minutes_behind_at_fetch']+=1
+            arm['m1_observed_fetch_denominator']+=1
+        else:
+            arm['m1_unknown_or_no_fetch']+=1
+        cause=p.get('classified_cause')
+        if cause=='NOT_REJECTED_BY_PAPER_TIMING':
+            arm['passed_paper_timing']+=1;block['paper_timing_pass']+=1
+        elif cause=='PAPER_AGE_OVER_30': arm['stale_paper_age']+=1
+        elif cause=='PREFLIGHT_LATE_HTTP_RECEIPT': arm['preflight_late']+=1
+        if status in ('API_RATE_LIMITED','SCAN_BUSY'): arm['rate_limited_or_busy']+=1
+    for b in by_block.values():
+        b['missing_slots']=max(0,b['matured_slots']-b['observed_distinct_slots'])
+    for name,a in arms.items():
+        count=a['matured_slots']; denominator=a['m1_observed_fetch_denominator']
+        a['missing_slots']=max(0,count-a['observed_distinct_slots'])
+        a['receipt_offset_seconds']=_v2436_percentiles(offsets[name])
+        a['observed_slot_coverage_pct']=round(100*a['observed_distinct_slots']/count,2) if count else None
+        a['paper_timing_pass_per_planned_slot_pct']=round(100*a['passed_paper_timing']/count,2) if count else None
+        a['m1_expected_available_at_fetch_pct']=round(100*a['m1_expected_available_at_fetch']/denominator,2) if denominator else None
+    full = now>=end+pd.Timedelta(minutes=1)
+    both_observed=all(arms[k]['observed_distinct_slots']>=30 for k in arms)
+    control=arms['BASELINE']['receipt_offset_seconds']['p50_seconds']
+    early=arms['EARLY']['receipt_offset_seconds']['p50_seconds']
+    observed_delta=round(early-control,3) if early is not None and control is not None else None
+    shift_observed=bool(both_observed and observed_delta is not None and observed_delta<=-2)
+    c_rate=arms['BASELINE']['paper_timing_pass_per_planned_slot_pct']
+    e_rate=arms['EARLY']['paper_timing_pass_per_planned_slot_pct']
+    delta_pp=round(e_rate-c_rate,2) if c_rate is not None and e_rate is not None else None
+    if truncated: qualification='TRUNCATED_DATABASE_ROWS_NOT_INTERPRETABLE'
+    elif not full: qualification='IN_PROGRESS_OR_NOT_STARTED_NO_CONCLUSION'
+    elif not both_observed: qualification='INSUFFICIENT_OBSERVED_SLOTS'
+    elif not shift_observed: qualification='EARLIER_ARRIVAL_NOT_DEMONSTRATED'
+    else: qualification='DESCRIPTIVE_COMPARISON_ONLY_NOT_CAUSAL'
+    return {
+        'version':VERSION,'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'source':'PERSISTED_PRE_REGISTERED_PLAN_AND_PAPER_SCAN_OBSERVATIONS_NO_PROVIDER_CALLS',
+        'experiment_id':plan['experiment_id'],'pair':plan['pair'],
+        'registered_at_utc':plan['registered_at_utc'],
+        'start_utc':plan['start_utc'],'end_utc':plan['end_utc'],
+        'sequence':'A-B-B-A','as_of_utc':now.isoformat(),
+        'experiment_completed':bool(full),'report_qualification':qualification,
+        'baseline_vs_early':arms,
+        'four_utc_day_blocks':[by_block[i+1] for i in range(4)],
+        'observed_median_http_offset_difference_early_minus_baseline_seconds':observed_delta,
+        'earlier_http_receipt_shift_observed_but_not_scheduler_dispatch_verified':shift_observed,
+        'paper_timing_pass_per_planned_slot_difference_early_minus_baseline_percentage_points':delta_pp,
+        'unattributable_rows_without_v2437_receipt':unavailable_receipts,
+        'off_cycle_http_receipts_excluded':off_cycle,
+        'outside_or_immature_receipts_excluded':outside_or_immature,
+        'row_limit_truncated':bool(truncated),'additional_twelvedata_calls':0,
+        'no_new_scans_or_retry_calls':True,
+        'existing_live_cron_changes':False,
+        'existing_m1_freshness_guard_seconds':PAPER_MAX_SIGNAL_AGE_SECONDS,
+        'reference_expiry_minutes':5,
+        'verified_external_scheduler_send_timestamps':0,
+        'warnings':[
+            'The API does NOT schedule or reschedule cron. A SINGLE existing external job must be changed by the operator at the pre-registered UTC block boundaries; no extra scans per slot.',
+            'A schedule target in seconds is an HTTP receipt TARGET, not guaranteed by cron-job.org or any other scheduler; verify second-level scheduling is possible before running.',
+            'Arm assignment is by pre-registered UTC day (intention-to-treat), never by success, status, actual observed offset or desired hypothesis.',
+            'Missing slots represent absence of matching persisted HTTP receipts, not proven missing cron dispatches; external manual scans are not authenticated as cron and can contaminate results.',
+            'Receipt-to-slot mapping uses inferred five-minute boundaries; arrivals >=60 seconds into a slot are treated as off-cycle rather than silently reclassified.',
+            'Readiness is conditional on observed provider fetch. A missing or late preflight request is NOT imputed as missing M1 at the provider.',
+            'The A-B-B-A comparison is nonrandomized across days, with temporal market conditions, DST, trading sessions, broker execution and provider publication timing unobserved.',
+            'Use observed HTTP offsets to evaluate adherence; caller-provided X-Scheduler-Sent-At-UTC timestamps are not authenticated scheduler data.',
+            'No evidence of increased trading edge, execution price, profit or real-time broker 5-minute expiry is produced.',
+        ],
+    }
+
+
+def _v2440_study_scan_rows(plan):
+    """Bounded database-only retrieval for one pair / four-day study."""
+    _paper_initialize()
+    start=pd.Timestamp(plan['start_utc']).tz_convert('UTC')
+    end=pd.Timestamp(plan['end_utc']).tz_convert('UTC')
+    with _paper_db() as conn:
+        rows=_paper_exec(conn, '''SELECT id,pair,scanned_at_utc,result_status,last_candles_json
+                                  FROM paper_scan_runs
+                                  WHERE pair=? AND scanned_at_utc>=? AND scanned_at_utc<?
+                                  ORDER BY scanned_at_utc ASC LIMIT 5001''',
+                          (plan['pair'],start.isoformat(),(end+pd.Timedelta(minutes=2)).isoformat())).fetchall()
+    return rows[:5000],len(rows)>5000
+
+
+@app.post('/api/backtest/research/timing-experiment/register',dependencies=[Depends(_paper_auth)])
+def v2440_register_timing_experiment(req: V2440RegisterRequest):
+    """Register a future immutable four-day timing observation before seeing outcomes."""
+    saved=_v2440_register(req)
+    return make_json_safe(_v2440_plan_public(saved))
+
+
+@app.get('/api/backtest/research/timing-experiment/plan/{experiment_id}',dependencies=[Depends(_paper_auth)])
+def v2440_timing_plan(experiment_id: str):
+    """Retrieve registered block calendar; never controls a scheduler."""
+    return make_json_safe(_v2440_plan_public(_v2440_fetch_plan(experiment_id)))
+
+
+@app.get('/api/backtest/research/timing-experiment/report/{experiment_id}',dependencies=[Depends(_paper_auth)])
+def v2440_timing_report(experiment_id: str):
+    """Intention-to-treat, missing-inclusive descriptive outcome audit."""
+    plan=_v2440_fetch_plan(experiment_id)
+    rows,truncated=_v2440_study_scan_rows(plan)
+    return make_json_safe(_v2440_report_from_rows(plan,rows,truncated=truncated))
