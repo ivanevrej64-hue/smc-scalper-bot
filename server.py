@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.34"
+VERSION = "2.4.35"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6651,6 +6651,11 @@ def api_health():
         "v2434_manual_only_no_execution": True,
         "v2434_live_paper_and_cron_unchanged": True,
         "v2434_extra_twelvedata_credits_per_paper_scan": 0,
+        "v2435_m5_quality_endpoint": "/api/backtest/research/m5-quality-5",
+        "v2435_multi_pair_cached_report_endpoint": "/api/backtest/research/m5-quality-pairs",
+        "v2435_expiry_minutes": 5,
+        "v2435_multi_pair_provider_calls": 0,
+        "v2435_live_paper_and_cron_unchanged": True,
         "v2432_stale_cause_audit_enabled": True,
         "v2432_no_extra_twelvedata_calls": True,
         "v2432_live_scoring_and_safety_unchanged": True,
@@ -8516,6 +8521,505 @@ def paper_export_csv():
 
 # ==================================================
 # v2.4.34 — ISOLATED M15 x M1 JOINT RESEARCH, EXACT 5-MIN PROXY
+# ==================================================
+# v2.4.35 — M5 QUALITY STUDY + PERSISTENT CROSS-PAIR REPORT
+import json as _v2435_json
+
+# ==================================================
+# Manual-only / research-only. NO new calls from /api/signal,
+# /api/paper/scan or cron. All production thresholds and gates are unchanged.
+# Variants use the exact same CLOSED historical H1/M15/M5/M1 data.
+# A study of several pairs is completed via SEPARATE private POST requests;
+# each consumes up to 4 provider calls and respects the existing minute/day
+# budget and the shared live scan lock. Cached reports use existing paper DB.
+
+V2435_M5_VARIANTS = (
+    "baseline_smc",
+    "m5_ema_only_v2434_control",
+    "m5_ema_joint_v2434_reference",
+    "m5_ema_joint_separation",
+    "m5_ema_joint_slope",
+    "m5_ema_joint_not_extended",
+    "m5_ema_joint_candle_quality",
+    "m5_ema_joint_combined",
+)
+
+V2435_M5_FILTERS = {
+    "m5_ema_joint_separation": ("separation",),
+    "m5_ema_joint_slope": ("slope",),
+    "m5_ema_joint_not_extended": ("not_extended",),
+    "m5_ema_joint_candle_quality": ("candle_quality",),
+    "m5_ema_joint_combined": (
+        "separation", "slope", "not_extended", "candle_quality",
+    ),
+}
+
+# PRE-DEFINED research hypotheses; deliberately not fitted to EUR/USD returns.
+V2435_SEPARATION_MIN_ATR = 0.15
+V2435_SLOPE_MIN_ATR = 0.08  # EMA20 change over three completed M5 bars
+V2435_MAX_EXTENSION_ATR = 0.85
+V2435_MIN_BODY_TO_RANGE = 0.30
+V2435_MAX_CANDLE_RANGE_ATR = 1.80
+
+
+class V2435M5QualityRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: str = Field(default="regular_forex")
+    sampling: str = Field(default="cron5")
+    cron_utc_minute_offset: int = Field(default=0, ge=0, le=4)
+    cooldown_minutes: int = Field(default=5, ge=5, le=30)
+    # To test earlier non-overlapping periods, pass a TZ-aware ISO timestamp.
+    # No future timestamp is allowed. Data availability is still provider-specific.
+    history_end_utc: datetime | None = None
+
+
+def _v2435_m5_features(m5_window: pd.DataFrame, direction: str):
+    """Directional M5 properties computed ONLY on closed candles <= evaluation.
+
+    Values are dimensionless ATR ratios, comparable across FX pip scales.
+    The current M5 candle is not in m5_window until it is fully closed.
+    """
+    if direction not in ("CALL", "PUT") or len(m5_window) < 60:
+        return {"valid": False, "checks": {k: False for k in (
+            "separation", "slope", "not_extended", "candle_quality")}}
+    close = m5_window["close"]
+    ema20 = close.ewm(span=20, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+    atr = float(calculate_atr(m5_window))
+    if not math.isfinite(atr) or atr <= 0:
+        return {"valid": False, "checks": {k: False for k in (
+            "separation", "slope", "not_extended", "candle_quality")}}
+    last = m5_window.iloc[-1]
+    close_price = float(last["close"])
+    fast, slow = float(ema20.iloc[-1]), float(ema50.iloc[-1])
+    prior_fast = float(ema20.iloc[-4])  # 3 PREVIOUS closed M5 intervals
+    sign = 1 if direction == "CALL" else -1
+    separation = sign * (fast - slow) / atr
+    slope = sign * (fast - prior_fast) / atr
+    extension = sign * (close_price - fast) / atr
+    candle_range = float(last["high"] - last["low"])
+    candle_body = abs(float(last["close"] - last["open"]))
+    body_ratio = candle_body / candle_range if candle_range > 0 else 0.0
+    range_atr = candle_range / atr
+    checks = {
+        "separation": bool(separation >= V2435_SEPARATION_MIN_ATR),
+        "slope": bool(slope >= V2435_SLOPE_MIN_ATR),
+        "not_extended": bool(0 <= extension <= V2435_MAX_EXTENSION_ATR),
+        "candle_quality": bool(sign * (float(last["close"]) - float(last["open"])) > 0
+                               and body_ratio >= V2435_MIN_BODY_TO_RANGE
+                               and range_atr <= V2435_MAX_CANDLE_RANGE_ATR
+                               and candle_range > 0),
+    }
+    return {
+        "valid": True,
+        "ema20_minus_ema50_in_direction_atr": round(separation, 6),
+        "ema20_3bar_slope_in_direction_atr": round(slope, 6),
+        "price_extension_from_ema20_atr": round(extension, 6),
+        "last_candle_body_ratio": round(body_ratio, 6),
+        "last_candle_range_atr": round(range_atr, 6),
+        "checks": checks,
+    }
+
+
+def _v2435_variant_parts(base_parts, windows, name, features_by_direction=None):
+    """Preserves v2.4.34 M15/M1 guards; added M5 changes only VETO signals."""
+    if name not in V2435_M5_VARIANTS:
+        raise ValueError("Unknown v2.4.35 research variant")
+    if name == "baseline_smc":
+        return base_parts
+    old_variant = ("m5_ema_control" if name == "m5_ema_only_v2434_control"
+                   else "m5_ema_plus_m1_three_plus_m15_safe")
+    parts = _m1_m15_research_parts(base_parts, windows, old_variant)
+    features = M1_M15_RESEARCH_COMPONENTS[old_variant]
+    _v2434_guard_variant(base_parts, parts, features)
+    # A quality filter may ONLY suppress an M5 signal; never create one.
+    requirements = V2435_M5_FILTERS.get(name, ())
+    if requirements and parts["M5"]["signal"] in ("CALL", "PUT"):
+        direction = parts["M5"]["signal"]
+        feature = ((features_by_direction or {}).get(direction)
+                   or _v2435_m5_features(windows["5min"], direction))
+        if not feature["valid"] or not all(feature["checks"].get(k, False)
+                                           for k in requirements):
+            parts["M5"]["signal"] = "WAIT"
+            parts["M5"]["score"] = 0
+            parts["M5"]["v2435_veto"] = [
+                key for key in requirements if not feature["checks"].get(key, False)
+            ] or ["FEATURES_NOT_AVAILABLE"]
+    return parts
+
+
+def _v2435_settle_compact(events, m1, pair):
+    """Exactly five minutes, no approximate later candle or broker-fill claim."""
+    outcome_counts = {str(x): {"wins": 0, "losses": 0, "draws": 0}
+                      for x in RESEARCH_ADVERSE_ENTRY_PIPS}
+    unresolved = 0
+    sample = []
+    for event in events:
+        exit_bar = _m1_candle_at_expiry(
+            m1, event["entry_time"] + pd.Timedelta(minutes=5))
+        if exit_bar is None:
+            unresolved += 1
+            continue
+        exit_price = float(exit_bar["exit_price"])
+        for pips in RESEARCH_ADVERSE_ENTRY_PIPS:
+            entry_price = float(event["entry_price"])
+            entry_price += ((1 if event["signal"] == "CALL" else -1)
+                            * pips * _pip_size_for_pair(pair))
+            outcome = _expiry_outcome(event["signal"], entry_price, exit_price)
+            outcome_counts[str(pips)][{"WIN": "wins", "LOSS": "losses",
+                                      "DRAW": "draws"}[outcome]] += 1
+        if len(sample) < 6:
+            sample.append({
+                "entry_time_utc": event["entry_time"].isoformat(),
+                "signal": event["signal"],
+                "outcome_at_0_pips": _expiry_outcome(
+                    event["signal"], event["entry_price"], exit_price),
+            })
+    base = outcome_counts["0.0"]
+    return {
+        "resolved": sum(base.values()),
+        "unresolved_exact_expiry": unresolved,
+        "wins": base["wins"], "losses": base["losses"], "draws": base["draws"],
+        "payout_analysis": _payout_analysis(base["wins"], base["losses"], base["draws"]),
+        "adverse_entry_pips": {
+            key: {
+                **value,
+                "win_rate_excluding_draws_percent": (
+                    round(100 * value["wins"] / (value["wins"] + value["losses"]), 2)
+                    if value["wins"] + value["losses"] else None),
+                "net_stake_units_at_80pct": round(value["wins"] * 0.8 - value["losses"], 4),
+            } for key, value in outcome_counts.items()
+        },
+        "sample": sample,
+    }
+
+
+def _v2435_empty_variant():
+    return {"directions": {"CALL": 0, "PUT": 0, "WAIT": 0},
+            "stage_counts": _new_funnel_counts(), "events": [],
+            "vetoed_m5_by_checks": {key: 0 for key in (
+                "separation", "slope", "not_extended", "candle_quality",
+                "FEATURES_NOT_AVAILABLE")}}
+
+
+def run_v2435_m5_quality(pair="EUR/USD", candle_count=2000,
+                          market_mode="regular_forex", cron_offset=0,
+                          cooldown=5, sampling="cron5", history_end_utc=None,
+                          history_override=None):
+    """One pair per invocation; all variants paired on one historical snapshot."""
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    if market_mode not in ("regular_forex", "all_data"):
+        raise HTTPException(status_code=400, detail="Invalid market_mode")
+    if not 1000 <= int(candle_count) <= BACKTEST_CANDLE_LIMIT:
+        raise HTTPException(status_code=400, detail="candles must be 1000..5000")
+    if sampling not in ("cron5", "all_m1"):
+        raise HTTPException(status_code=400, detail="Invalid sampling mode")
+    if not (0 <= int(cron_offset) <= 4 and 5 <= int(cooldown) <= 30):
+        raise HTTPException(status_code=400, detail="Invalid cron offset or cooldown")
+    end = None
+    if history_end_utc is not None:
+        end = pd.Timestamp(history_end_utc)
+        if pd.isna(end) or end.tzinfo is None:
+            raise HTTPException(status_code=422, detail="history_end_utc must be timezone-aware")
+        end = end.tz_convert("UTC")
+        if end > pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=5):
+            raise HTTPException(status_code=422, detail="history_end_utc must be in the past")
+    raw = history_override if history_override is not None else {
+        tf: get_market_data(pair, tf, outputsize=candle_count, end_date=end)
+        for tf in ANALYSIS_TIMEFRAMES
+    }
+    for tf in ANALYSIS_TIMEFRAMES:
+        if tf not in raw or not isinstance(raw[tf].index, pd.DatetimeIndex):
+            raise HTTPException(status_code=422, detail=f"Missing datetime history: {tf}")
+    history = {
+        tf: (_regular_forex_filter(raw[tf], tf) if market_mode == "regular_forex"
+             else raw[tf].copy()) for tf in ANALYSIS_TIMEFRAMES
+    }
+    for tf, frame in history.items():
+        if frame.empty or frame.index.tz is None or not frame.index.is_monotonic_increasing or not frame.index.is_unique:
+            raise HTTPException(status_code=422, detail=f"Malformed {tf} history")
+    m1 = history["1min"]
+    if len(m1) < 1000:
+        raise HTTPException(status_code=422, detail="At least 1000 M1 candles required")
+    rows = {key: _v2435_empty_variant() for key in V2435_M5_VARIANTS}
+    evaluated_times = []
+    counters = {"eligible_slots": 0, "evaluated": 0,
+                "skipped_insufficient_history": 0, "skipped_m1_gap": 0}
+    feature_stats = {"m5_active_evaluations": 0, "quality_check_passes": {
+        k: 0 for k in ("separation", "slope", "not_extended", "candle_quality")}}
+    cached_features = {}  # Same M5 candle can serve several M1 evaluation slots.
+
+    for open_at, candle in m1.iterrows():
+        evaluation_at = open_at + TIMEFRAMES["1min"]
+        if sampling == "cron5" and evaluation_at.minute % 5 != int(cron_offset):
+            continue
+        counters["eligible_slots"] += 1
+        windows = {tf: _closed_candle_slice(history[tf], tf, evaluation_at,
+                                              max_rows=CANDLE_LIMIT)
+                   for tf in ANALYSIS_TIMEFRAMES}
+        if any(len(windows[tf]) < 60 for tf in ANALYSIS_TIMEFRAMES):
+            counters["skipped_insufficient_history"] += 1
+            continue
+        if windows["1min"].index[-1] != open_at:
+            counters["skipped_m1_gap"] += 1
+            continue
+        if any(windows[tf].index[-1] + TIMEFRAMES[tf] > evaluation_at
+               for tf in ANALYSIS_TIMEFRAMES):
+            raise HTTPException(status_code=502, detail="RESEARCH_LOOKAHEAD_BLOCKED")
+        base = analyze_multi_timeframe(windows, include_m5_diagnostics=False)
+        parts_base = base["analysis"]
+        direction, score = _research_decision(parts_base)
+        if direction != base["signal"] or score != {"CALL": base["score"]["CALL"], "PUT": base["score"]["PUT"]}:
+            raise HTTPException(status_code=502, detail="RESEARCH_BASELINE_MISMATCH")
+        counters["evaluated"] += 1
+        evaluated_times.append(evaluation_at)
+        current_m5_index = windows["5min"].index[-1]
+        if current_m5_index not in cached_features:
+            cached_features[current_m5_index] = {
+                direction: _v2435_m5_features(windows["5min"], direction)
+                for direction in ("CALL", "PUT")
+            }
+        features_by_direction = cached_features[current_m5_index]
+        for variant in V2435_M5_VARIANTS:
+            parts = _v2435_variant_parts(parts_base, windows, variant,
+                                          features_by_direction)
+            new_direction, _ = _research_decision(parts)
+            row = rows[variant]
+            row["directions"][new_direction] += 1
+            row["stage_counts"][_classify_evaluation_stage({
+                "analysis": parts, "signal": new_direction})] += 1
+            if "v2435_veto" in parts["M5"]:
+                for check in parts["M5"]["v2435_veto"]:
+                    row["vetoed_m5_by_checks"][check] += 1
+            if new_direction in ("CALL", "PUT"):
+                row["events"].append({"entry_time": evaluation_at,
+                    "entry_price": float(candle["close"]), "signal": new_direction})
+            if variant == "m5_ema_joint_v2434_reference" and parts["M5"]["signal"] in ("CALL", "PUT"):
+                feature_stats["m5_active_evaluations"] += 1
+                for check, passed in features_by_direction[parts["M5"]["signal"]]["checks"].items():
+                    feature_stats["quality_check_passes"][check] += int(passed)
+
+    split_position = int(len(evaluated_times) * 0.7)
+    split_at = (evaluated_times[split_position] if split_position < len(evaluated_times)
+                else None)
+    reference_events = rows["m5_ema_joint_v2434_reference"]["events"]
+    result_variants = {}
+    for name, row in rows.items():
+        events = row["events"]
+        spaced = _v2426_cooldown_events(events, cooldown)
+        early = [e for e in spaced if split_at is None or e["entry_time"] < split_at]
+        late = [e for e in spaced if split_at is not None and e["entry_time"] >= split_at]
+        reference_keys = {(e["entry_time"], e["signal"]) for e in reference_events}
+        if name in V2435_M5_FILTERS:
+            # Strict veto-only candidates MUST be a subset of v2.4.34 control.
+            if not {(e["entry_time"], e["signal"]) for e in events} <= reference_keys:
+                raise HTTPException(status_code=502, detail="M5_FILTER_CREATED_NEW_SIGNAL")
+        outcome = _v2435_settle_compact(spaced, m1, pair)
+        result_variants[name] = {
+            "experimental_m5_filters": list(V2435_M5_FILTERS.get(name, ())),
+            "signal_counts": row["directions"],
+            "candidate_signals": len(events),
+            "candidate_signals_after_cooldown": len(spaced),
+            "vetoed_m5_by_checks": row["vetoed_m5_by_checks"],
+            "stage_counts": row["stage_counts"],
+            "five_minute_cooldown": outcome,
+            "early_70pct_cooldown": _v2435_settle_compact(early, m1, pair),
+            "late_30pct_cooldown": _v2435_settle_compact(late, m1, pair),
+            "low_sample_under_30": outcome["resolved"] < 30,
+        }
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "pair": pair,
+        "market_mode": market_mode,
+        "sampling": sampling,
+        "candles_requested": int(candle_count),
+        "history_end_utc_requested": end.isoformat() if end is not None else None,
+        "cron_slot_spacing_minutes": 5,
+        "cron_slot_minute_offset_utc": int(cron_offset),
+        "cooldown_minutes": int(cooldown),
+        "reference_expiry_minutes": 5,
+        "source_history_requests_if_manually_invoked": 4 if history_override is None else 0,
+        "extra_twelvedata_calls_on_automatic_paper_scans": 0,
+        "available_candles": {tf: len(history[tf]) for tf in ANALYSIS_TIMEFRAMES},
+        "history_m1_first_open_utc": m1.index[0].isoformat(),
+        "history_m1_last_open_utc": m1.index[-1].isoformat(),
+        "evaluated_first_utc": evaluated_times[0].isoformat() if evaluated_times else None,
+        "evaluated_last_utc": evaluated_times[-1].isoformat() if evaluated_times else None,
+        "late_30pct_starts_at_utc": split_at.isoformat() if split_at is not None else None,
+        **counters,
+        "m5_feature_audit": feature_stats,
+        "m5_filters_predeclared": {
+            "min_ema20_ema50_separation_atr": V2435_SEPARATION_MIN_ATR,
+            "min_ema20_three_closed_bar_slope_atr": V2435_SLOPE_MIN_ATR,
+            "max_price_extension_from_ema20_atr": V2435_MAX_EXTENSION_ATR,
+            "min_last_m5_candle_body_to_range": V2435_MIN_BODY_TO_RANGE,
+            "max_last_m5_candle_range_atr": V2435_MAX_CANDLE_RANGE_ATR,
+        },
+        "baseline_rechecked_at_each_evaluation": True,
+        "same_candles_used_for_all_variants": True,
+        "no_future_candles_in_decision": True,
+        "m15_invalidated_break_never_reenabled": True,
+        "m5_filters_are_veto_only": True,
+        "live_and_paper_rules_unchanged": True,
+        "min_score": MIN_SCORE,
+        "variants": result_variants,
+        "warnings": [
+            "Fixed research filters are hypotheses, not profitable live rules.",
+            "Historical 5min return is exact M1 CLOSE proxy; no broker fill or spread is known.",
+            "M5, M15, H1, M1 inputs use only candles completed before each entry.",
+            "70/30 early/late split is descriptive and NOT genuine external validation.",
+            "No signal-freshness or cron arrival-time replay from historical candles.",
+            "A low trade count or all-PUT exposure makes pair and variant rankings unstable.",
+            "Manual runs require four TwelveData calls per pair; multiple pairs must be run separately.",
+            "No production-signal changes, no automatic paper research calls, no broker execution.",
+        ],
+    })
+
+
+V2435_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS v2435_m5_research (
+    pair TEXT PRIMARY KEY,
+    captured_at_utc TEXT NOT NULL,
+    report_json TEXT NOT NULL
+)
+"""
+
+
+def _v2435_persist_report(report):
+    """Separate table, existing persistent paper database, no scans modified."""
+    _paper_require_storage_config()
+    with _paper_db() as conn:
+        _paper_exec(conn, V2435_TABLE_DDL)
+        _paper_exec(conn, """INSERT INTO v2435_m5_research
+            (pair, captured_at_utc, report_json) VALUES (?, ?, ?)
+            ON CONFLICT(pair) DO UPDATE SET
+                captured_at_utc=excluded.captured_at_utc,
+                report_json=excluded.report_json
+        """, (report["pair"], pd.Timestamp.now(tz="UTC").isoformat(),
+              _v2435_json.dumps(report, ensure_ascii=False, allow_nan=False)))
+    return "PERSISTED_IN_PAPER_DATABASE"
+
+
+def _v2435_pairs_comparison(reports, requested_pairs):
+    """Read cached summaries only; comparisons cannot fetch TwelveData."""
+    by_pair = {r["pair"]: r for r in reports if r.get("version") == VERSION
+               and r.get("pair") in requested_pairs}
+    missing = [p for p in requested_pairs if p not in by_pair]
+    comparisons = {}
+    signatures = set()
+    for pair in requested_pairs:
+        report = by_pair.get(pair)
+        if report is None:
+            continue
+        signatures.add((report["candles_requested"], report["sampling"],
+                        report["market_mode"], report["cooldown_minutes"],
+                        report["cron_slot_minute_offset_utc"]))
+        variants = {}
+        for name in V2435_M5_VARIANTS:
+            variant = report["variants"][name]
+            outcome = variant["five_minute_cooldown"]
+            payout = outcome["payout_analysis"]["payout_rates"]["80"]
+            variants[name] = {
+                "candidates": variant["candidate_signals_after_cooldown"],
+                "wins": outcome["wins"], "losses": outcome["losses"],
+                "draws": outcome["draws"], "resolved": outcome["resolved"],
+                "unresolved_exact_expiry": outcome["unresolved_exact_expiry"],
+                "win_rate_excluding_draws_percent": outcome["payout_analysis"]["win_rate_excluding_draws_percent"],
+                "model_net_stake_units_at_80pct": payout["net_units_per_1_unit_stake"],
+                "model_return_on_stakes_percent_at_80pct": payout["return_on_total_stakes_percent"],
+                "low_sample_under_30": variant["low_sample_under_30"],
+            }
+        comparisons[pair] = {
+            "evaluated": report["evaluated"],
+            "cached_at_utc": report.get("_v2435_cache_time_utc"),
+            "observed_range_first_utc": report["evaluated_first_utc"],
+            "observed_range_last_utc": report["evaluated_last_utc"],
+            "candles_requested": report["candles_requested"],
+            "history_end_utc_requested": report["history_end_utc_requested"],
+            "variants": variants,
+        }
+    dates = [(r["observed_range_first_utc"], r["observed_range_last_utc"])
+             for r in comparisons.values()]
+    same_window = len(set(dates)) <= 1
+    nonempty_outcomes = [v for p in comparisons.values()
+                         for v in p["variants"].values() if v["candidates"] > 0]
+    all_nonempty_have_30_resolved = bool(nonempty_outcomes) and all(
+        v["resolved"] >= 30 for v in nonempty_outcomes)
+    return {
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "source": "PERSISTED_SINGLE_PAIR_STUDIES_NO_PROVIDER_CALLS",
+        "requested_pairs": requested_pairs,
+        "compared_pairs": list(comparisons),
+        "missing_pairs": missing,
+        "same_study_parameters": len(signatures) <= 1,
+        "identical_evaluated_time_windows": same_window,
+        "all_nonempty_variant_samples_at_least_30": all_nonempty_have_30_resolved,
+        "reference_expiry_minutes": 5,
+        "additional_twelvedata_calls": 0,
+        "pair_results": comparisons,
+        "warnings": [
+            "Cached summaries are the latest saved manual run for each pair, not live signals.",
+            "Different periods or parameter choices invalidate simple cross-pair rankings.",
+            "Even 30 trades are not evidence of independent or profitable outcomes.",
+            "M1 historical close is not a broker entry or settlement quote.",
+            "Only completed comparisons are shown; missing pairs were not tested by this route.",
+        ],
+    }
+
+
+@app.post("/api/backtest/research/m5-quality-5", dependencies=[Depends(_paper_auth)])
+def v2435_m5_quality_research(req: V2435M5QualityRequest):
+    """Authenticated single-pair manual study; no cron integration."""
+    pair = req.pair.strip().upper()
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "Another scan or research run is already active",
+        }, headers={"Retry-After": "15"})
+    try:
+        # Claim only a pre-check, never pre-spend credits. Each provider call
+        # is billed by get_market_data under existing limiter.
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        report = run_v2435_m5_quality(
+            pair=pair, candle_count=req.candles, market_mode=req.market_mode,
+            sampling=req.sampling, cron_offset=req.cron_utc_minute_offset,
+            cooldown=req.cooldown_minutes, history_end_utc=req.history_end_utc)
+        try:
+            report["storage_status"] = _v2435_persist_report(report)
+        except Exception:
+            # The study succeeded even if paper DB is temporarily unavailable.
+            logger.exception("v2.4.35 research persistence unavailable")
+            report["storage_status"] = "UNAVAILABLE_RESULTS_NOT_SAVED"
+        return report
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
+
+@app.get("/api/backtest/research/m5-quality-pairs", dependencies=[Depends(_paper_auth)])
+def v2435_m5_quality_pair_comparison(
+        pairs: str = Query(default="EUR/USD,GBP/USD,USD/JPY,AUD/USD,USD/CHF,EUR/JPY")):
+    """Compare up to six persisted reports with ZERO network/provider credits."""
+    requested = [p.strip().upper() for p in pairs.split(",")]
+    if (not requested or len(requested) > 6 or len(set(requested)) != len(requested)
+            or any(p not in ALLOWED_PAIRS for p in requested)):
+        raise HTTPException(status_code=400, detail="Use 1..6 unique allowed Forex pairs")
+    with _paper_db() as conn:
+        _paper_exec(conn, V2435_TABLE_DDL)
+        rows = _paper_exec(conn, "SELECT captured_at_utc, report_json FROM v2435_m5_research").fetchall()
+    reports = []
+    for row in rows:
+        report = _v2435_json.loads(row["report_json"])
+        report["_v2435_cache_time_utc"] = row["captured_at_utc"]
+        reports.append(report)
+    return _v2435_pairs_comparison(reports, requested)
+
+
 # ==================================================
 # No calls from /api/signal or /api/paper/scan, no new cron work.
 # One MANUAL private request can fetch four OHLC histories (each billed);
