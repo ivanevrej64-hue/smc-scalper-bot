@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.38"
+VERSION = "2.4.39"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6678,6 +6678,12 @@ def api_health():
         "v2438_inferred_slot_not_verified": True,
         "v2438_historical_sensitivity_shifts_seconds": [2, 5, 10],
         "v2438_additional_twelvedata_calls": 0,
+        "v2439_m1_scheduler_audit_endpoint": "/api/backtest/research/m1-scheduler-audit",
+        "v2439_m1_scheduler_recent_endpoint": "/api/backtest/research/m1-scheduler-audit/recent",
+        "v2439_additional_twelvedata_calls": 0,
+        "v2439_live_cron_strategy_unchanged": True,
+        "v2439_observed_scheduler_send_verified": False,
+        "v2439_paper_freshness_seconds_unchanged": PAPER_MAX_SIGNAL_AGE_SECONDS,
         "v2438_cron_freshness_strategy_unchanged": True,
         "v2435_expiry_minutes": 5,
         "v2435_multi_pair_provider_calls": 0,
@@ -10493,4 +10499,322 @@ def v2438_timing_optimization_recent(limit: int = Query(default=15,ge=1,le=50),
         'hours':hours, 'scans':[ _v2438_scan_projection(row) for row in rows ],
         'additional_twelvedata_calls':0,
         'changes_to_scan_cron_strategy_or_retry_rules':False,
+    })
+# =============================================================
+# v2.4.39 — READ-ONLY M1 AVAILABILITY & SCHEDULER AUDIT
+# =============================================================
+# Only persisted v2.4.37 timing evidence. Does NOT intercept scans,
+# alter cron, fetch provider data, rescore signals, or change paper gates.
+# In particular a M1 candle observed at a fetch is NOT known to have
+# existed at the preceding HTTP receipt or before that fetch.
+
+
+def _v2439_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _v2439_nonnegative(value):
+    value = _v2438_finite_number(value)
+    return value if value is not None and value >= 0 else None
+
+
+def _v2439_m1_readiness(m1, *, preflight=False):
+    """Readiness observed at market-data fetch, not HTTP receipt/pub-time.
+
+    This is evidence about filtered candles, not the age of the signal,
+    external provider publication, or a broker settlement quote.
+    """
+    if preflight:
+        return 'UNKNOWN_PREFLIGHT_NO_PROVIDER_QUERY'
+    lag = _v2438_finite_number(m1.get('expected_minus_filtered_open_seconds'))
+    if lag is None:
+        return 'UNKNOWN_NO_ALIGNED_CLOSED_M1_EVIDENCE'
+    if lag < 0:
+        return 'ANOMALOUS_FILTERED_LATER_THAN_EXPECTED'
+    if lag == 0:
+        return 'EXPECTED_CLOSED_M1_OBSERVED_AT_FETCH'
+    if lag <= 60:
+        return 'FILTERED_M1_ONE_MINUTE_BEHIND'
+    return 'FILTERED_M1_MORE_THAN_ONE_MINUTE_BEHIND'
+
+
+def _v2439_scan_projection(row):
+    """Extract only recorded evidence; malformed/legacy entries stay unknown."""
+    r = dict(row)
+    result = {
+        'scan_id': r.get('id'), 'pair': r.get('pair'),
+        'scan_status': r.get('result_status'),
+        'logged_at_utc': r.get('scanned_at_utc'),
+        'has_v2437_evidence': False,
+        'm1_readiness_at_observed_provider_fetch': 'UNKNOWN_NO_V2437_AUDIT',
+        'real_scheduler_send_verified': False,
+    }
+    payload = _paper_parse_diagnostic_payload(r.get('last_candles_json'))
+    pipeline = _v2439_dict(payload.get('_v2419_live_pipeline'))
+    audit = _v2439_dict(pipeline.get('timing_diagnostics_v2437'))
+    if audit.get('schema') != 'timing_diagnostics_v2437':
+        return result
+
+    cause = str(audit.get('classified_cause') or 'UNCLASSIFIED')
+    preflight = cause == 'PREFLIGHT_LATE_HTTP_RECEIPT'
+    m1 = _v2439_dict(audit.get('m1'))
+    scheduler = _v2439_dict(audit.get('optional_scheduler_send'))
+    phases = _v2439_dict(audit.get('phase_durations_seconds'))
+    received = _v2437_timestamp(audit.get('http_receipt_observed_utc'))
+    received_iso = received.isoformat() if received is not None else None
+    # This offset assumes an arbitrary floor(5-minute) bucket. It is
+    # not evidence that the cron was scheduled at this boundary.
+    inferred = (round((received-received.floor('5min')).total_seconds(), 3)
+                if received is not None else None)
+    stored_offset = _v2438_finite_number(audit.get('http_receipt_offset_from_inferred_slot_seconds'))
+    offset_consistency = (abs(inferred-stored_offset) <= 0.01
+                          if inferred is not None and stored_offset is not None
+                          else None)
+    latency_claim = _v2439_nonnegative(scheduler.get('claimed_send_to_server_receipt_seconds'))
+    plausible_claim = scheduler.get('present') is True and scheduler.get('validation') == 'PLAUSIBLE_UNVERIFIED'
+    if not plausible_claim or latency_claim is None or latency_claim > 900:
+        latency_claim = None
+    attempts = m1.get('attempts_observed')
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        attempts = None
+    raw_flag = m1.get('raw_expected_available')
+    if not isinstance(raw_flag, bool):
+        raw_flag = None
+    readiness = _v2439_m1_readiness(m1, preflight=preflight)
+    age = _v2438_finite_number(m1.get('paper_gate_age_seconds'))
+    limit = _v2439_nonnegative(m1.get('paper_age_limit_seconds'))
+    overrun = round(age-limit,3) if age is not None and limit is not None and age > limit else None
+    provider_duration = _v2439_nonnegative(phases.get('provider_pipeline'))
+    receipt_to_gate = _v2439_nonnegative(phases.get('http_receipt_to_paper_freshness_gate'))
+    raw_filtered_discordant = (
+        raw_flag is True and readiness in (
+            'FILTERED_M1_ONE_MINUTE_BEHIND',
+            'FILTERED_M1_MORE_THAN_ONE_MINUTE_BEHIND')
+    )
+    rate = _v2439_dict(audit.get('rate_limit'))
+    return {
+        **result,
+        'has_v2437_evidence': True,
+        'classified_cause': cause,
+        'http_receipt_observed_utc': received_iso,
+        'http_receipt_offset_from_inferred_5min_slot_seconds': inferred,
+        'inferred_5min_slot_offset_bucket': _v2438_receipt_bucket(inferred),
+        'stored_inferred_slot_offset_matches_receipt': offset_consistency,
+        'm1_readiness_at_observed_provider_fetch': readiness,
+        'm1_expected_minus_filtered_seconds': _v2438_finite_number(m1.get('expected_minus_filtered_open_seconds')),
+        'm1_expected_closed_open_utc': m1.get('analysis_expected_closed_open_utc'),
+        'm1_filtered_closed_open_utc': m1.get('filtered_latest_open_utc'),
+        'm1_provider_diagnosis_context_only': m1.get('provider_diagnosis_context_only'),
+        'm1_fetch_attempts_logged': attempts,
+        'm1_refresh_stop_reason': m1.get('m1_refresh_stop_reason'),
+        'm1_raw_expected_present_at_fetch': raw_flag,
+        'raw_expected_present_while_filtered_behind_context_only': raw_filtered_discordant,
+        'm1_age_at_paper_gate_seconds': age,
+        'paper_age_limit_seconds': limit,
+        'age_limit_overrun_seconds': overrun,
+        'provider_pipeline_duration_seconds': provider_duration,
+        'receipt_to_paper_gate_duration_seconds': receipt_to_gate,
+        'scheduler_claim_quality': (str(scheduler.get('validation') or 'MISSING_VALIDATION')
+                                    if scheduler.get('present') else 'ABSENT'),
+        'caller_claimed_send_to_receipt_seconds_unverified': latency_claim,
+        'real_scheduler_send_verified': False,
+        'rate_limit_reason_code': rate.get('reason_code') if r.get('result_status') == 'API_RATE_LIMITED' else None,
+    }
+
+
+def _v2439_gap_category(seconds):
+    """Spacing of observed HTTP receipts for one currency pair."""
+    s = _v2439_nonnegative(seconds)
+    if s is None:
+        return 'INVALID_INTERVAL'
+    if s < 60:
+        return 'UNDER_60S_CLUSTER_OR_REPEAT'
+    if abs(s-300) <= 10:
+        return 'NEAR_5MIN_PLUS_MINUS_10S'
+    if abs(s-600) <= 10:
+        return 'NEAR_10MIN_PLUS_MINUS_10S'
+    if s >= 610:
+        return 'LONG_OR_OFF_CYCLE_GAP'
+    return 'IRREGULAR_BETWEEN_1_AND_10MIN'
+
+
+def _v2439_cadence_by_pair(evidence):
+    """Observed HTTP arrival cadence only, never cron schedule reliability."""
+    by_pair = {}
+    for p in evidence:
+        if not p['has_v2437_evidence']:
+            continue
+        ts = _v2437_timestamp(p.get('http_receipt_observed_utc'))
+        if ts is None:
+            continue
+        by_pair.setdefault(p['pair'], []).append(ts)
+    outputs = {}
+    for pair, stamps in sorted(by_pair.items()):
+        stamps.sort()
+        gaps = [(b-a).total_seconds() for a,b in zip(stamps,stamps[1:])]
+        gaps = [g for g in gaps if g >= 0 and math.isfinite(g)]
+        bucket = _v2437_Counter(_v2439_gap_category(g) for g in gaps)
+        outputs[pair] = {
+            'observed_http_receipts': len(stamps),
+            'adjacent_intervals':len(gaps),
+            'gap_buckets': dict(bucket),
+            'http_interarrival_seconds':_v2436_percentiles(gaps),
+            'cron_trigger_or_delivery_verified':False,
+        }
+    return outputs
+
+
+def _v2439_summary_from_rows(rows, hours, *, truncated=False, recent_limit=12):
+    """Aggregate v2437 audits with exact denominators and provenance."""
+    status_counts = _v2437_Counter()
+    cause_counts = _v2437_Counter()
+    readiness_counts = _v2437_Counter()
+    readiness_by_slot = {}
+    readiness_by_cause = {}
+    readiness_by_pair = {}
+    provider_diag = _v2437_Counter()
+    refresh_reasons = _v2437_Counter()
+    attempt_hist = _v2437_Counter()
+    raw_flags = _v2437_Counter()
+    claim_quality = _v2437_Counter()
+    rate_codes = _v2437_Counter()
+    claim_latency = []
+    provider_durations = {}
+    age_overruns = {}
+    near_threshold_ready = 0
+    preflight_without_provider = 0
+    expected_behind_stale = 0
+    raw_present_filtered_behind = 0
+    legacy = 0
+    audited = []
+    recent = []
+    for row in rows:
+        p = _v2439_scan_projection(row)
+        status = str(p.get('scan_status') or 'UNKNOWN')
+        status_counts[status] += 1
+        if not p['has_v2437_evidence']:
+            legacy += 1
+            continue
+        audited.append(p)
+        if len(recent) < recent_limit:
+            recent.append(p)
+        cause = p['classified_cause']
+        ready = p['m1_readiness_at_observed_provider_fetch']
+        slot = p['inferred_5min_slot_offset_bucket']
+        pair = str(p['pair'] or 'UNKNOWN')
+        cause_counts[cause] += 1
+        readiness_counts[ready] += 1
+        readiness_by_slot.setdefault(slot,_v2437_Counter())[ready] += 1
+        readiness_by_cause.setdefault(cause,_v2437_Counter())[ready] += 1
+        readiness_by_pair.setdefault(pair,_v2437_Counter())[ready] += 1
+        if p['m1_provider_diagnosis_context_only']:
+            provider_diag[str(p['m1_provider_diagnosis_context_only'])] += 1
+        if p['m1_refresh_stop_reason']:
+            refresh_reasons[str(p['m1_refresh_stop_reason'])] += 1
+        attempts = p['m1_fetch_attempts_logged']
+        attempt_hist[str(attempts) if attempts is not None else 'UNKNOWN'] += 1
+        raw = p['m1_raw_expected_present_at_fetch']
+        raw_flags['TRUE' if raw is True else 'FALSE' if raw is False else 'UNKNOWN'] += 1
+        raw_present_filtered_behind += int(p['raw_expected_present_while_filtered_behind_context_only'])
+        claim_quality[p['scheduler_claim_quality']] += 1
+        claimed = p['caller_claimed_send_to_receipt_seconds_unverified']
+        if claimed is not None:
+            claim_latency.append(claimed)
+        if status == 'API_RATE_LIMITED':
+            rate_codes[str(p['rate_limit_reason_code'] or 'UNKNOWN')] += 1
+        if p['provider_pipeline_duration_seconds'] is not None:
+            provider_durations.setdefault(ready,[]).append(p['provider_pipeline_duration_seconds'])
+        if p['age_limit_overrun_seconds'] is not None and cause=='PAPER_AGE_OVER_30':
+            age_overruns.setdefault(ready,[]).append(p['age_limit_overrun_seconds'])
+            if ready=='EXPECTED_CLOSED_M1_OBSERVED_AT_FETCH' and p['age_limit_overrun_seconds'] <= 2:
+                near_threshold_ready += 1
+        if cause=='PAPER_AGE_OVER_30' and ready in ('FILTERED_M1_ONE_MINUTE_BEHIND', 'FILTERED_M1_MORE_THAN_ONE_MINUTE_BEHIND'):
+            expected_behind_stale += 1
+        if cause=='PREFLIGHT_LATE_HTTP_RECEIPT':
+            preflight_without_provider += 1
+    observed_m1 = sum(n for k,n in readiness_counts.items() if k in (
+        'EXPECTED_CLOSED_M1_OBSERVED_AT_FETCH',
+        'FILTERED_M1_ONE_MINUTE_BEHIND',
+        'FILTERED_M1_MORE_THAN_ONE_MINUTE_BEHIND'))
+    ready_count = readiness_counts['EXPECTED_CLOSED_M1_OBSERVED_AT_FETCH']
+    return {
+        'version':VERSION, 'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'source':'PERSISTED_V2437_M1_AND_HTTP_EVIDENCE_ONLY_NO_PROVIDER_CALLS',
+        'hours':hours,'scans_examined':len(rows),
+        'audited_v2437_scans':len(audited), 'legacy_without_v2437_evidence':legacy,
+        'truncated_to_safety_limit':bool(truncated),
+        'all_scan_status_counts':dict(status_counts),
+        'audited_primary_cause_counts':dict(cause_counts),
+        'm1_readiness_at_observed_fetch_counts':dict(readiness_counts),
+        'm1_readiness_by_inferred_receipt_offset':{k:dict(v) for k,v in sorted(readiness_by_slot.items())},
+        'm1_readiness_by_primary_cause':{k:dict(v) for k,v in sorted(readiness_by_cause.items())},
+        'm1_readiness_by_pair':{k:dict(v) for k,v in sorted(readiness_by_pair.items())},
+        'm1_evidence_coverage':{
+            'aligned_closed_m1_fetch_observations': observed_m1,
+            'expected_m1_seen_at_observed_fetch': ready_count,
+            'filtered_m1_behind_at_observed_fetch': observed_m1-ready_count,
+            'observed_readiness_percent_not_provider_sla':round(100*ready_count/observed_m1,2) if observed_m1 else None,
+            'unknown_or_not_queried_excluded_from_denominator':len(audited)-observed_m1,
+        },
+        'm1_provider_diagnoses_context_only':dict(provider_diag),
+        'm1_refresh_stop_reasons_context_only':dict(refresh_reasons),
+        'm1_fetch_attempts_logged_counts':dict(attempt_hist),
+        'raw_has_expected_closed_m1_flag_counts':dict(raw_flags),
+        'raw_expected_present_but_filtered_behind_count_context_only':raw_present_filtered_behind,
+        'provider_pipeline_duration_by_readiness_seconds':{k:_v2436_percentiles(v) for k,v in provider_durations.items()},
+        'paper_age_overrun_by_readiness_seconds':{k:_v2436_percentiles(v) for k,v in age_overruns.items()},
+        'practical_diagnostics_not_proven_recoveries':{
+            'paper_age_over_30_expected_bar_seen_overrun_at_most_2s':near_threshold_ready,
+            'paper_age_over_30_filtered_bar_behind_expected':expected_behind_stale,
+            'preflight_skips_with_no_provider_m1_evidence':preflight_without_provider,
+        },
+        'scheduler_audit':{
+            'externally_claimed_send_quality_unverified_counts':dict(claim_quality),
+            'caller_claimed_send_to_http_receipt_unverified_seconds':_v2436_percentiles(claim_latency),
+            'http_arrival_cadence_by_pair_not_scheduler_dispatch':_v2439_cadence_by_pair(audited),
+            'verified_external_scheduler_send_timestamps':0,
+            'verified_cron_delivery_latency_available':False,
+            'measures_actual_dispatch_latency':False,
+        },
+        'audited_api_rate_limit_reason_codes':dict(rate_codes),
+        'recent_audited_examples':recent,
+        'additional_twelvedata_calls':0,
+        'existing_m1_paper_freshness_limit_seconds_unchanged':PAPER_MAX_SIGNAL_AGE_SECONDS,
+        'reference_expiry_minutes_unchanged':5,
+        'changes_to_paper_scan_cron_signal_or_retry_rules':False,
+        'warnings':[
+            'M1 readiness is observed only when fetched by the provider, not at HTTP receipt or an earlier hypothetical request.',
+            'The expected closed M1 missing in an observed response is not proof of a provider outage or a publication timestamp.',
+            'HTTP arrival cadence is grouped per pair, may include manual scans, and does not prove scheduler dispatch, delivery, or missed cron jobs.',
+            'Optional X-Scheduler-Sent-At-UTC is caller-controlled and never verifies the actual external send time; no signed scheduler source is configured.',
+            'An apparent raw-versus-filtered candle mismatch may reflect intentional no-look-ahead/safety filtering, not an algorithm defect.',
+            'A smaller timing overrun is a diagnostic target, not an actual recovered signal, broker fill, or profitable trade.',
+            'Legacy scans lack v2.4.37 evidence, and are never backfilled; no API credits, cron, M1 guard, trading logic or execution changes.',
+        ],
+    }
+
+
+@app.get('/api/backtest/research/m1-scheduler-audit', dependencies=[Depends(_paper_auth)])
+def v2439_m1_scheduler_audit(hours: int = Query(default=24,ge=1,le=168),
+                             pair: str | None = Query(default=None),
+                             recent_limit: int = Query(default=12,ge=0,le=50)):
+    """Read-only M1 provider-observation and observed HTTP receipt cadence."""
+    rows = _v2438_read_rows(hours, pair, 5001)
+    return make_json_safe(_v2439_summary_from_rows(rows[:5000], hours,
+                           truncated=len(rows)>5000, recent_limit=recent_limit))
+
+
+@app.get('/api/backtest/research/m1-scheduler-audit/recent',dependencies=[Depends(_paper_auth)])
+def v2439_m1_scheduler_recent(hours: int = Query(default=24,ge=1,le=168),
+                              pair: str | None = Query(default=None),
+                              limit: int = Query(default=15,ge=1,le=50)):
+    """Last saved scan receipts and M1 availability; never fetches quotes."""
+    rows = _v2438_read_rows(hours,pair,limit)
+    return make_json_safe({
+        'version':VERSION,'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'source':'PERSISTED_V2437_M1_AND_HTTP_EVIDENCE_ONLY_NO_PROVIDER_CALLS',
+        'hours':hours, 'scans':[_v2439_scan_projection(r) for r in rows],
+        'additional_twelvedata_calls':0,
+        'real_scheduler_send_verified':False,
+        'changes_to_paper_scan_cron_signal_or_retry_rules':False,
     })
