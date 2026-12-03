@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.36"
+VERSION = "2.4.37"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -45,12 +45,21 @@ import time as _v2430_time
 from contextvars import ContextVar as _v2431_ContextVar
 # Populated only during authenticated paper scans; reset in finally.
 _v2431_paper_fetch_audit = _v2431_ContextVar("v2431_paper_fetch_audit", default=None)
+# Optional scheduler-side timestamp. A client claim is NEVER treated as verified.
+_v2437_scheduler_claim = _v2431_ContextVar("v2437_scheduler_sent_at_utc_claim", default=None)
 
 @app.middleware("http")
 async def _v2430_http_receipt_audit(request: Request, call_next):
     if request.url.path == "/api/paper/scan":
         request.state.v2430_received_utc = pd.Timestamp.now(tz="UTC")
         request.state.v2430_received_perf_ns = _v2430_time.perf_counter_ns()
+        # Caller-controlled clock claim (optional), not a verified cron timestamp.
+        claim = request.headers.get("X-Scheduler-Sent-At-UTC")
+        token = _v2437_scheduler_claim.set(claim[:80] if claim else None)
+        try:
+            return await call_next(request)
+        finally:
+            _v2437_scheduler_claim.reset(token)
     return await call_next(request)
 
 TWELVEDATA_KEY = os.getenv("TWELVEDATA_KEY")
@@ -6659,6 +6668,11 @@ def api_health():
         "v2436_research_only_no_execution": True,
         "v2436_historical_delay_resolution_seconds": 60,
         "v2436_additional_automatic_twelvedata_calls": 0,
+        "v2437_timing_diagnostics_endpoint": "/api/backtest/research/timing-diagnostics",
+        "v2437_timing_recent_endpoint": "/api/backtest/research/timing-diagnostics/recent",
+        "v2437_optional_scheduler_timestamp_header": "X-Scheduler-Sent-At-UTC_UNVERIFIED",
+        "v2437_no_additional_twelvedata_calls": True,
+        "v2437_trading_rules_and_paper_gates_unchanged": True,
         "v2435_expiry_minutes": 5,
         "v2435_multi_pair_provider_calls": 0,
         "v2435_live_paper_and_cron_unchanged": True,
@@ -6948,6 +6962,11 @@ def _paper_record_scan_result(pair: str, timeframe: str, result: dict, candle_ti
     status = str(result.get("status", "UNKNOWN"))
     trade = result.get("trade") or {}
     timing = timing or {}
+    # Passive v2.4.37 audit. Failures must never change the original scan result.
+    try:
+        timing = _v2437_enrich_paper_timing(timing, status)
+    except Exception:
+        logger.exception("Optional v2.4.37 paper timing audit failed; preserving scan result")
     scan_id = str(uuid.uuid4())
     try:
         with _paper_db() as conn:
@@ -9836,3 +9855,361 @@ def v2436_server_timing(hours: int = Query(default=24, ge=1, le=168),
                 ORDER BY scanned_at_utc DESC LIMIT 3001""",
                 (cutoff.isoformat(),)).fetchall()
     return _v2436_server_timing_from_rows(rows[:3000], hours, truncated=len(rows)>3000)
+
+# =============================================================
+# v2.4.37 — PASSIVE OBSERVED TIMING FORENSICS FOR PAPER SCANS
+# =============================================================
+# NO retries, network calls, changes to live analysis, threshold, clock
+# used by the freshness gate, cron, strategy decisions, or expiry.
+# Only append bounded metadata to the ALREADY EXISTING paper scan JSON.
+
+from collections import Counter as _v2437_Counter
+
+
+def _v2437_timestamp(value):
+    """Parse only explicitly timezone-aware timestamps; no guessed UTC."""
+    if value is None or value == "":
+        return None
+    try:
+        timestamp = pd.Timestamp(value)
+        if pd.isna(timestamp) or timestamp.tzinfo is None:
+            return None
+        return timestamp.tz_convert("UTC")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _v2437_delta_seconds(first, second):
+    a, b = _v2437_timestamp(first), _v2437_timestamp(second)
+    if a is None or b is None:
+        return None
+    return round(float((b - a).total_seconds()), 3)
+
+
+def _v2437_observed_scheduler_claim(received):
+    """Optional external header is caller-declared and cannot verify cron delivery.
+
+    Never accept a future claim or claim older than 15 minutes as usable for
+    an illustrative interval. This does not authenticate clock quality.
+    """
+    raw = _v2437_scheduler_claim.get()
+    if not raw:
+        return {"present": False, "provenance": "NO_SCHEDULER_SEND_INSTRUMENTATION",
+                "claimed_send_utc": None, "claimed_send_to_server_receipt_seconds": None,
+                "verified_cron_send": False}
+    claimed = _v2437_timestamp(raw)
+    delta = _v2437_delta_seconds(claimed, received) if claimed is not None else None
+    plausible = delta is not None and 0 <= delta <= 900
+    return {
+        "present": True,
+        "provenance": "CALLER_SUPPLIED_HEADER_NOT_INDEPENDENTLY_VERIFIED",
+        "claimed_send_utc": claimed.isoformat() if plausible else None,
+        "claimed_send_to_server_receipt_seconds": delta if plausible else None,
+        "verified_cron_send": False,
+        "validation": "PLAUSIBLE_UNVERIFIED" if plausible else "INVALID_OR_CLOCK_SKEW_OR_TOO_OLD",
+    }
+
+
+def _v2437_build_scan_audit(timing, status):
+    """Explain a persisted scan using ONLY source timestamps already captured.
+
+    Classification is based on the *existing* final paper decision and its
+    original v2432 audit; provider M1 diagnostics are contextual, never proof
+    that the provider caused a late/stale decision.
+    """
+    timing = timing if isinstance(timing, dict) else {}
+    pipeline = timing.get("live_pipeline") or {}
+    if not isinstance(pipeline, dict):
+        pipeline = {}
+    request = pipeline.get("request_timing_audit_v2430") or {}
+    preflight = pipeline.get("paper_preflight_v2433") or {}
+    stale = pipeline.get("stale_cause_audit_v2432") or {}
+    if not isinstance(request, dict): request = {}
+    if not isinstance(preflight, dict): preflight = {}
+    if not isinstance(stale, dict): stale = {}
+
+    receive = _v2437_timestamp(request.get("http_application_received_at_utc")
+                               or preflight.get("request_received_utc"))
+    now = pd.Timestamp.now(tz="UTC")
+    receipt_iso = receive.isoformat() if receive is not None else None
+    slot = receive.floor("5min") if receive is not None else None
+    # Use original explicit audit for decisions; do not recompute a freshness gate.
+    if status == "SCAN_BUSY":
+        cause, evidence = "SCAN_LOCK_BUSY", "SCAN_BUSY_RESULT_STATUS"
+    elif status == "API_RATE_LIMITED":
+        cause, evidence = "PROVIDER_OR_LOCAL_CREDIT_LIMIT", "API_RATE_LIMITED_RESULT_STATUS"
+    elif status == "STALE_SKIPPED":
+        if preflight.get("decision") == "SKIP_NO_PROVIDER_CALLS":
+            cause, evidence = "PREFLIGHT_LATE_HTTP_RECEIPT", "PAPER_PREFLIGHT_V2433"
+        elif stale.get("primary_cause"):
+            cause = str(stale["primary_cause"])
+            evidence = "EXISTING_V2432_PAPER_GATE_AUDIT"
+        else:
+            cause, evidence = "STALE_REASON_NOT_INSTRUMENTED", "RESULT_STATUS_ONLY"
+    elif status in ("WAIT", "CAPTURED", "ALREADY_CAPTURED", "SIGNAL_OBSERVED"):
+        cause, evidence = "NOT_REJECTED_BY_PAPER_TIMING", "SCAN_RESULT_STATUS"
+    else:
+        cause, evidence = "OTHER_SCAN_STATUS", "RESULT_STATUS_ONLY"
+
+    rate = timing.get("rate_limit_audit") or {}
+    if not isinstance(rate, dict): rate = {}
+    rate_reason = (str(rate.get("reason_code") or "UNKNOWN")
+                   if status in ("API_RATE_LIMITED", "SCAN_BUSY") else None)
+    rate_scope = ("UPSTREAM_REPORTED_429" if (rate_reason or "").startswith("UPSTREAM_")
+                  else "LOCAL_PROCESS_BUDGET" if (rate_reason or "").startswith("LOCAL_")
+                  else "UNKNOWN") if status == "API_RATE_LIMITED" else None
+
+    # Successful scans store the fetches nested in live_pipeline. Rejected scans
+    # may store it outside that tree. Neither path adds a provider request.
+    fetch_audit = pipeline.get("market_data_fetch_audit_v2431") or timing.get("market_data_fetch_audit_v2431") or {}
+    fetches = fetch_audit.get("fetches") or [] if isinstance(fetch_audit, dict) else []
+    m1_fetches = [x for x in fetches if isinstance(x, dict) and x.get("interval") == "1min"]
+    m1 = m1_fetches[-1] if m1_fetches else {}
+    m1_details = (timing.get("candles") or {}).get("1min") or {}
+    if not isinstance(m1_details, dict): m1_details = {}
+    provider = m1_details.get("provider_diagnostics") or {}
+    if not isinstance(provider, dict): provider = {}
+    m1_expected = m1.get("expected_closed_open_utc") or provider.get("expected_latest_closed_open_utc")
+    m1_last_usable = m1.get("filtered_latest_open_utc") or provider.get("filtered_latest_open_utc")
+    m1_last_raw = m1.get("raw_latest_open_utc") or provider.get("raw_latest_open_utc")
+    m1_diagnosis = m1.get("diagnosis") or provider.get("diagnosis")
+    m1_refresh = m1_details.get("m1_refresh") or {}
+    if not isinstance(m1_refresh, dict):
+        m1_refresh = {}
+
+    age = timing.get("signal_age_seconds")
+    if not isinstance(age, (int, float)) or isinstance(age, bool) or not math.isfinite(age):
+        age = None
+    last_closed = request.get("last_closed_m1_open_utc")
+    if last_closed is None and timing.get("signal_available_at_utc"):
+        avail = _v2437_timestamp(timing.get("signal_available_at_utc"))
+        last_closed = (avail - pd.Timedelta(minutes=1)).isoformat() if avail is not None else None
+    now_iso = now.isoformat()
+    return {
+        "schema": "timing_diagnostics_v2437",
+        "scan_status": status,
+        "classified_cause": cause,
+        "classification_evidence": evidence,
+        "http_receipt_observed_utc": receipt_iso,
+        "inferred_schedule_slot_utc": slot.isoformat() if slot is not None else None,
+        "http_receipt_offset_from_inferred_slot_seconds":
+            round((receive-slot).total_seconds(), 3) if slot is not None else None,
+        "schedule_slot_verified": False,
+        "optional_scheduler_send": _v2437_observed_scheduler_claim(receipt_iso),
+        "timeline_utc": {
+            "snapshot_ready": (pipeline.get("m1_scan_start_sync_v2429") or {}).get("snapshot_ready_at_utc"),
+            "lock_attempt": request.get("lock_attempt_at_utc"),
+            "provider_pipeline_start": request.get("provider_pipeline_started_at_utc"),
+            "scan_analysis_finish": request.get("scan_call_finished_at_utc"),
+            "paper_freshness_gate": stale.get("paper_gate_observed_at_utc") or timing.get("observed_at_utc"),
+            "diagnostics_pre_db_insert": now_iso,
+        },
+        "phase_durations_seconds": {
+            "receipt_to_snapshot_ready": _v2437_delta_seconds(receipt_iso, (pipeline.get("m1_scan_start_sync_v2429") or {}).get("snapshot_ready_at_utc")),
+            "receipt_to_lock_attempt": _v2437_delta_seconds(receipt_iso, request.get("lock_attempt_at_utc")),
+            "lock_attempt_to_provider_start": _v2437_delta_seconds(request.get("lock_attempt_at_utc"), request.get("provider_pipeline_started_at_utc")),
+            "provider_pipeline": _v2437_delta_seconds(request.get("provider_pipeline_started_at_utc"), request.get("scan_call_finished_at_utc")),
+            "analysis_finish_to_paper_freshness_gate": _v2437_delta_seconds(request.get("scan_call_finished_at_utc"), stale.get("paper_gate_observed_at_utc") or timing.get("observed_at_utc")),
+            "http_receipt_to_paper_freshness_gate": _v2437_delta_seconds(receipt_iso, stale.get("paper_gate_observed_at_utc") or timing.get("observed_at_utc")),
+        },
+        "m1": {
+            "analysis_expected_closed_open_utc": m1_expected,
+            "raw_latest_open_utc": m1_last_raw,
+            "filtered_latest_open_utc": m1_last_usable,
+            "selected_closed_open_utc": last_closed,
+            "provider_diagnosis_context_only": m1_diagnosis,
+            "attempts_observed": len(m1_fetches),
+            "raw_expected_available": m1.get("raw_has_expected_closed_bar", provider.get("raw_has_expected_closed_bar")),
+            "expected_minus_filtered_open_seconds": _v2437_delta_seconds(m1_last_usable, m1_expected),
+            "first_gate_age_seconds": stale.get("analysis_gate_age_seconds"),
+            "paper_gate_age_seconds": age,
+            "analysis_gate_status": stale.get("analysis_gate_status"),
+            "paper_gate_check": stale.get("paper_gate_check"),
+            "m1_refresh_stop_reason": m1_refresh.get("stop_reason") or (timing.get("live_pipeline") or {}).get("m1_refresh_stop_reason"),
+            "paper_age_limit_seconds": PAPER_MAX_SIGNAL_AGE_SECONDS,
+        },
+        "rate_limit": {
+            "reason_code": rate_reason,
+            "origin_evidence": rate_scope,
+            "retry_after_seconds": rate.get("retry_after_seconds") if status in ("API_RATE_LIMITED", "SCAN_BUSY") else None,
+            "local_minute_used": rate.get("local_minute_used") if status == "API_RATE_LIMITED" else None,
+            "local_minute_budget": rate.get("local_minute_budget") if status == "API_RATE_LIMITED" else None,
+            "local_day_used": rate.get("local_day_used") if status == "API_RATE_LIMITED" else None,
+            "local_day_limit": rate.get("local_day_limit") if status == "API_RATE_LIMITED" else None,
+        },
+        "provider_publication_at_utc": None,
+        "broker_execution_at_utc": None,
+        "broker_price": None,
+        "no_provider_calls": True,
+        "no_change_to_signal_or_freshness_gates": True,
+    }
+
+
+def _v2437_enrich_paper_timing(timing, status):
+    """Append a diagnostic only; never re-evaluate a candle or reject a scan."""
+    original = timing if isinstance(timing, dict) else {}
+    updated = dict(original)
+    pipeline = updated.get("live_pipeline") or {}
+    pipeline = dict(pipeline) if isinstance(pipeline, dict) else {}
+    pipeline["timing_diagnostics_v2437"] = _v2437_build_scan_audit(updated, status)
+    updated["live_pipeline"] = pipeline
+    return updated
+
+
+def _v2437_summary_from_rows(rows, hours, *, truncated=False, recent_limit=12):
+    """Aggregate persisted scan evidence, excluding uninstru­mented legacy rows."""
+    statuses = _v2437_Counter()
+    reasons = _v2437_Counter()
+    rate_codes = _v2437_Counter()
+    rate_scopes = _v2437_Counter()
+    provider_diagnoses = _v2437_Counter()
+    receipt_buckets = _v2437_Counter()
+    scheduler_claims = _v2437_Counter()
+    phases = {}
+    m1_lags = []
+    ages = []
+    negative_paper_ages = 0
+    legacy = 0
+    fresh = 0
+    stale = 0
+    recent = []
+    for row in rows:
+        r = dict(row)
+        status = str(r.get("result_status") or "UNKNOWN")
+        statuses[status] += 1
+        payload = _paper_parse_diagnostic_payload(r.get("last_candles_json"))
+        pipeline = payload.get("_v2419_live_pipeline") or {}
+        audit = pipeline.get("timing_diagnostics_v2437") if isinstance(pipeline, dict) else None
+        if not isinstance(audit, dict) or audit.get("schema") != "timing_diagnostics_v2437":
+            legacy += 1
+            continue
+        fresh += int(r.get("freshness_status") == "FRESH")
+        stale += int(r.get("freshness_status") == "STALE")
+        reasons[str(audit.get("classified_cause") or "UNCLASSIFIED")] += 1
+        rate = audit.get("rate_limit") or {}
+        if status == "API_RATE_LIMITED":
+            rate_codes[str(rate.get("reason_code") or "UNKNOWN")] += 1
+            rate_scopes[str(rate.get("origin_evidence") or "UNKNOWN")] += 1
+        m1 = audit.get("m1") or {}
+        if m1.get("provider_diagnosis_context_only"):
+            provider_diagnoses[str(m1["provider_diagnosis_context_only"])] += 1
+        lag = m1.get("expected_minus_filtered_open_seconds")
+        if isinstance(lag, (int, float)) and math.isfinite(lag):
+            m1_lags.append(float(lag))
+        age = m1.get("paper_gate_age_seconds")
+        if isinstance(age, (int, float)) and math.isfinite(age):
+            ages.append(float(age))
+            if age < 0:
+                negative_paper_ages += 1
+        offset = audit.get("http_receipt_offset_from_inferred_slot_seconds")
+        if isinstance(offset, (int, float)) and math.isfinite(offset):
+            receipt_buckets["0_30s" if offset < 30 else "30_60s" if offset < 60 else "60s_or_more"] += 1
+        else:
+            receipt_buckets["NO_OBSERVED_HTTP_RECEIPT"] += 1
+        claimed = audit.get("optional_scheduler_send") or {}
+        scheduler_claims[str(claimed.get("validation") or "ABSENT")] += 1
+        for name, val in (audit.get("phase_durations_seconds") or {}).items():
+            if isinstance(val, (int, float)) and math.isfinite(val) and val >= 0:
+                phases.setdefault(name, []).append(float(val))
+        if len(recent) < recent_limit:
+            recent.append({"scan_id":r.get("id"), "pair":r.get("pair"),
+                           "scan_status":status, "logged_at_utc":r.get("scanned_at_utc"),
+                           "cause":audit.get("classified_cause"),
+                           "receipt_utc":audit.get("http_receipt_observed_utc"),
+                           "inferred_slot_offset_seconds":offset,
+                           "m1_diagnosis":m1.get("provider_diagnosis_context_only"),
+                           "m1_expected_minus_filtered_seconds":lag,
+                           "m1_paper_age_seconds":age,
+                           "rate_limit_reason":rate.get("reason_code"),
+                           "phases_seconds":audit.get("phase_durations_seconds")})
+    return {
+        "version": VERSION, "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "source": "PERSISTED_PAPER_SCAN_V2437_PASSIVE_DIAGNOSTICS",
+        "window_hours": hours, "scans_examined":len(rows),
+        "audited_v2437":len(rows)-legacy, "older_without_v2437":legacy,
+        "truncated_to_safety_limit": bool(truncated),
+        "all_scan_status_counts":dict(statuses),
+        "v2437_fresh_scans":fresh, "v2437_stale_scans":stale,
+        "v2437_classified_causes":dict(reasons),
+        "api_rate_limit_reason_codes":dict(rate_codes),
+        "api_rate_limit_origin_evidence":dict(rate_scopes),
+        "provider_m1_diagnoses_context_not_causality":dict(provider_diagnoses),
+        "http_receipt_offsets_from_inferred_cron_slot":dict(receipt_buckets),
+        "optional_scheduler_claim_quality":dict(scheduler_claims),
+        "phase_durations_seconds":{name:_v2436_percentiles(values) for name,values in phases.items()},
+        "m1_expected_minus_filtered_seconds":_v2436_percentiles(m1_lags),
+        "m1_paper_gate_age_seconds":_v2436_percentiles(ages),
+        "negative_not_yet_closed_m1_paper_age_count":negative_paper_ages,
+        "recent_examples":recent,
+        "additional_twelvedata_calls":0,
+        "warnings":[
+            "Only scans made after deploying v2.4.37 have v2437 evidence; older scans are shown in status totals but excluded from v2437 cause metrics.",
+            "Cron slot is inferred from the server HTTP receipt; cron-job.org trigger time and network/Render queueing cannot be inferred without scheduler-side instrumentation.",
+            "Optional X-Scheduler-Sent-At-UTC is caller-supplied and unverified; never interpret it as an authoritative cron timestamp.",
+            "Provider M1 diagnosis is context, not proof that stale scans were caused by a provider outage.",
+            "No broker quote, broker execution or provider publication timestamp is observed.",
+            "Freshness guard, retry rules, scan strategy and 5-minute research expiry are unchanged.",
+        ],
+    }
+
+
+@app.get("/api/backtest/research/timing-diagnostics", dependencies=[Depends(_paper_auth)])
+def v2437_timing_diagnostics(hours: int = Query(default=24, ge=1, le=168),
+                             pair: str | None = Query(default=None),
+                             recent_limit: int = Query(default=12, ge=0, le=50)):
+    """Read-only analysis of observed server timestamps and original gate causes."""
+    if pair is not None:
+        pair = pair.strip().upper()
+        if pair not in ALLOWED_PAIRS:
+            raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        if pair:
+            rows = _paper_exec(conn, """SELECT id,pair,scanned_at_utc,result_status,freshness_status,
+              last_candles_json FROM paper_scan_runs
+              WHERE scanned_at_utc>=? AND pair=? ORDER BY scanned_at_utc DESC LIMIT 5001""",
+              (cutoff,pair)).fetchall()
+        else:
+            rows = _paper_exec(conn, """SELECT id,pair,scanned_at_utc,result_status,freshness_status,
+              last_candles_json FROM paper_scan_runs
+              WHERE scanned_at_utc>=? ORDER BY scanned_at_utc DESC LIMIT 5001""",
+              (cutoff,)).fetchall()
+    return make_json_safe(_v2437_summary_from_rows(rows[:5000],hours,
+                                                  truncated=len(rows)>5000,
+                                                  recent_limit=recent_limit))
+
+
+@app.get("/api/backtest/research/timing-diagnostics/recent", dependencies=[Depends(_paper_auth)])
+def v2437_timing_recent(limit: int = Query(default=15,ge=1,le=50),
+                        pair: str | None = Query(default=None)):
+    """Detailed per-scan provenance; only previously saved paper diagnostics."""
+    if pair is not None:
+        pair=pair.strip().upper()
+        if pair not in ALLOWED_PAIRS:
+            raise HTTPException(status_code=400,detail="Unsupported Forex pair")
+    _paper_initialize()
+    # Include legacy rows but clearly distinguish which cannot be diagnosed.
+    with _paper_db() as conn:
+        if pair:
+            rows=_paper_exec(conn,"""SELECT id,pair,scanned_at_utc,result_status,last_candles_json
+                FROM paper_scan_runs WHERE pair=? ORDER BY scanned_at_utc DESC LIMIT ?""",
+                (pair,limit)).fetchall()
+        else:
+            rows=_paper_exec(conn,"""SELECT id,pair,scanned_at_utc,result_status,last_candles_json
+                FROM paper_scan_runs ORDER BY scanned_at_utc DESC LIMIT ?""",
+                (limit,)).fetchall()
+    out=[]
+    for row in rows:
+        record=dict(row)
+        payload=_paper_parse_diagnostic_payload(record.get("last_candles_json"))
+        pipeline=payload.get("_v2419_live_pipeline") or {}
+        audit=pipeline.get("timing_diagnostics_v2437") if isinstance(pipeline,dict) else None
+        out.append({"scan_id":record.get("id"),"pair":record.get("pair"),
+                    "status":record.get("result_status"),
+                    "logged_at_utc":record.get("scanned_at_utc"),
+                    "timing_diagnostics_v2437":audit if isinstance(audit,dict) else None,
+                    "legacy_without_v2437":not isinstance(audit,dict)})
+    return {"version":VERSION,"mode":"RESEARCH_ONLY_NO_EXECUTION",
+            "source":"PERSISTED_PAPER_SCANS_NO_PROVIDER_CALLS",
+            "scans":out,"additional_twelvedata_calls":0}
