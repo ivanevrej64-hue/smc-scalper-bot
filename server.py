@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.35"
+VERSION = "2.4.36"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6653,6 +6653,12 @@ def api_health():
         "v2434_extra_twelvedata_credits_per_paper_scan": 0,
         "v2435_m5_quality_endpoint": "/api/backtest/research/m5-quality-5",
         "v2435_multi_pair_cached_report_endpoint": "/api/backtest/research/m5-quality-pairs",
+        "v2436_execution_validation_endpoint": "/api/backtest/research/execution-validation-5",
+        "v2436_validation_runs_endpoint": "/api/backtest/research/validation-runs",
+        "v2436_server_timing_endpoint": "/api/backtest/research/server-timing",
+        "v2436_research_only_no_execution": True,
+        "v2436_historical_delay_resolution_seconds": 60,
+        "v2436_additional_automatic_twelvedata_calls": 0,
         "v2435_expiry_minutes": 5,
         "v2435_multi_pair_provider_calls": 0,
         "v2435_live_paper_and_cron_unchanged": True,
@@ -8706,7 +8712,7 @@ def _v2435_empty_variant():
 def run_v2435_m5_quality(pair="EUR/USD", candle_count=2000,
                           market_mode="regular_forex", cron_offset=0,
                           cooldown=5, sampling="cron5", history_end_utc=None,
-                          history_override=None):
+                          history_override=None, capture=None):
     """One pair per invocation; all variants paired on one historical snapshot."""
     if pair not in ALLOWED_PAIRS:
         raise HTTPException(status_code=400, detail="Unsupported Forex pair")
@@ -8829,6 +8835,15 @@ def run_v2435_m5_quality(pair="EUR/USD", candle_count=2000,
             "late_30pct_cooldown": _v2435_settle_compact(late, m1, pair),
             "low_sample_under_30": outcome["resolved"] < 30,
         }
+    if capture is not None:
+        # v2.4.36: passive AFTER-DECISION event capture for private validation.
+        # The v2.4.35 result, scoring and market decisions remain identical.
+        capture["m1"] = m1
+        capture["events_by_variant"] = {
+            key: _v2426_cooldown_events(row["events"], cooldown)
+            for key, row in rows.items()
+        }
+        capture["evaluated_times"] = tuple(evaluated_times)
     return make_json_safe({
         "version": VERSION,
         "mode": "RESEARCH_ONLY_NO_EXECUTION",
@@ -8905,7 +8920,7 @@ def _v2435_persist_report(report):
 
 def _v2435_pairs_comparison(reports, requested_pairs):
     """Read cached summaries only; comparisons cannot fetch TwelveData."""
-    by_pair = {r["pair"]: r for r in reports if r.get("version") == VERSION
+    by_pair = {r["pair"]: r for r in reports if r.get("version") in ("2.4.35", VERSION)
                and r.get("pair") in requested_pairs}
     missing = [p for p in requested_pairs if p not in by_pair]
     comparisons = {}
@@ -9344,3 +9359,480 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=int(os.getenv("PORT", 8000))
     )
+# ==================================================
+# v2.4.36 — MANUAL EXECUTION-QUALITY / MULTI-WINDOW VALIDATION
+# ==================================================
+# Strategy, /api/signal, /api/paper/scan, clock and provider budget are
+# unchanged. This research is strictly read-only with regard to trading.
+# Historical 60/120-second entry delays are minute-CLOSE scenarios; live
+# seconds-scale provider readiness is measured separately from saved scans.
+import hashlib as _v2436_hashlib
+import json as _v2436_json
+from typing import Literal as _v2436_Literal
+
+V2436_DELAY_MINUTES = (0, 1, 2)
+V2436_EMBARGO_MINUTES = 7  # 5m expiry + maximum 2m historical entry delay
+V2436_ADVERSE_PIPS = (0.0, 0.2, 0.5, 1.0)
+V2436_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS v2436_validation_runs (
+    run_id TEXT PRIMARY KEY,
+    pair TEXT NOT NULL,
+    cohort TEXT NOT NULL,
+    study_signature TEXT NOT NULL,
+    window_start_utc TEXT NOT NULL,
+    window_end_utc TEXT NOT NULL,
+    captured_at_utc TEXT NOT NULL,
+    report_json TEXT NOT NULL
+)
+"""
+
+
+class V2436ExecutionValidationRequest(BaseModel):
+    pair: str = Field(default="EUR/USD")
+    candles: int = Field(default=2000, ge=1000, le=5000)
+    market_mode: _v2436_Literal["regular_forex", "all_data"] = "regular_forex"
+    sampling: _v2436_Literal["cron5", "all_m1"] = "cron5"
+    cron_utc_minute_offset: int = Field(default=0, ge=0, le=4)
+    cooldown_minutes: int = Field(default=5, ge=5, le=30)
+    history_end_utc: datetime | None = None
+    cohort: _v2436_Literal["exploratory", "holdout"] = "exploratory"
+
+
+def _v2436_group(rows, *, delay_minutes=0, adverse_pips=0.0):
+    """One mutually exclusive outcome per simulated signal; DRAW returns stake."""
+    outcomes = [r["scenarios"][str(delay_minutes)][str(adverse_pips)] for r in rows]
+    wins = outcomes.count("WIN")
+    losses = outcomes.count("LOSS")
+    draws = outcomes.count("DRAW")
+    unresolved = outcomes.count("UNRESOLVED")
+    resolved = wins + losses + draws
+    net = 0.8 * wins - losses
+    return {
+        "events": len(rows), "resolved": resolved, "unresolved_exact_m1": unresolved,
+        "wins": wins, "losses": losses, "draws": draws,
+        "win_rate_excluding_draws_percent": round(100*wins/(wins+losses), 2) if wins+losses else None,
+        "model_net_stake_units_at_80pct": round(net, 4),
+        "model_return_on_resolved_stakes_percent_at_80pct": round(100*net/resolved, 2) if resolved else None,
+        "low_sample_under_30": resolved < 30,
+    }
+
+
+def _v2436_event_record(event, m1, pair):
+    """Historical OHLC-only delayed entry; decision always at ORIGINAL time.
+
+    For delay d, entry is CLOSE of M1 opened at original_entry+d-1m;
+    expiry is CLOSE of M1 opened at original_entry+d+4m, exactly 5m later.
+    No sub-minute fills, broker quotes, actual signal-arrival latency or
+    real settlement can be reconstructed from M1 bars.
+    """
+    at = pd.Timestamp(event["entry_time"])
+    if at.tzinfo is None:
+        raise ValueError("Entry time must be timezone-aware")
+    signal = event["signal"]
+    if signal not in ("CALL", "PUT"):
+        raise ValueError("Non-directional event")
+    unit = _pip_size_for_pair(pair)
+    sign = 1 if signal == "CALL" else -1
+    by_delay = {}
+    for delay in V2436_DELAY_MINUTES:
+        shifted_at = at + pd.Timedelta(minutes=delay)
+        # Requires exactly the closed M1 bar at the simulated later boundary.
+        entry_bar = _m1_candle_at_expiry(m1, shifted_at)
+        exit_bar = _m1_candle_at_expiry(m1, shifted_at + pd.Timedelta(minutes=5))
+        if entry_bar is None or exit_bar is None:
+            by_delay[str(delay)] = {str(x): "UNRESOLVED" for x in V2436_ADVERSE_PIPS}
+            continue
+        entry_price = float(entry_bar["exit_price"])
+        exit_price = float(exit_bar["exit_price"])
+        by_delay[str(delay)] = {
+            str(adverse): _expiry_outcome(signal, entry_price + sign*adverse*unit, exit_price)
+            for adverse in V2436_ADVERSE_PIPS
+        }
+    return {
+        "entry_time_utc": at.isoformat(),
+        "direction": signal,
+        "session": _v2427_session(at),
+        "scenarios": by_delay,
+    }
+
+
+def _v2436_study_signature(request):
+    # Fixed strategy, no risk of mixing incompatible research settings.
+    settings = {
+        "market_mode": request.market_mode,
+        "sampling": request.sampling,
+        "candles_requested": request.candles,
+        "cron_utc_minute_offset": request.cron_utc_minute_offset,
+        "cooldown_minutes": request.cooldown_minutes,
+        "reference_expiry_minutes": 5,
+        "variant_definitions": "v2435_frozen",
+        "delay_minutes": list(V2436_DELAY_MINUTES),
+        "adverse_pips": list(V2436_ADVERSE_PIPS),
+    }
+    raw = _v2436_json.dumps(settings, sort_keys=True, separators=(",", ":"))
+    return _v2436_hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def run_v2436_execution_validation(req: V2436ExecutionValidationRequest, *, history_override=None):
+    """One 4-series fetch at most, single decision pass via v2.4.35 engine."""
+    pair = req.pair.strip().upper()
+    if pair not in ALLOWED_PAIRS:
+        raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    if req.cohort == "holdout" and req.history_end_utc is None:
+        raise HTTPException(status_code=422, detail="Holdout requires explicit history_end_utc")
+    capture = {}
+    baseline = run_v2435_m5_quality(
+        pair=pair, candle_count=req.candles, market_mode=req.market_mode,
+        cron_offset=req.cron_utc_minute_offset, cooldown=req.cooldown_minutes,
+        sampling=req.sampling, history_end_utc=req.history_end_utc,
+        history_override=history_override, capture=capture,
+    )
+    m1 = capture["m1"]
+    first, last = baseline["evaluated_first_utc"], baseline["evaluated_last_utc"]
+    if not first or not last:
+        raise HTTPException(status_code=422, detail="No eligible historical evaluations")
+    summary = {}
+    for variant in V2435_M5_VARIANTS:
+        events = capture["events_by_variant"][variant]
+        rows = [_v2436_event_record(event, m1, pair) for event in events]
+        # No re-cooldown inside a group: use globally selected events.
+        by_direction = {
+            direction: _v2436_group([r for r in rows if r["direction"] == direction])
+            for direction in ("CALL", "PUT")
+        }
+        by_session = {
+            session: _v2436_group([r for r in rows if r["session"] == session])
+            for session in (
+                "asia_tokyo", "london_only", "new_york_only",
+                "london_new_york_overlap", "outside_named_sessions",
+            )
+        }
+        by_scenario = {
+            str(delay): {
+                str(pip): _v2436_group(rows, delay_minutes=delay, adverse_pips=pip)
+                for pip in V2436_ADVERSE_PIPS
+            }
+            for delay in V2436_DELAY_MINUTES
+        }
+        reference = baseline["variants"][variant]["five_minute_cooldown"]
+        primary = by_scenario["0"]["0.0"]
+        for key in ("resolved", "wins", "losses", "draws"):
+            if primary[key] != reference[key]:
+                raise HTTPException(status_code=502, detail={
+                    "code": "V2436_REFERENCE_REPLAY_MISMATCH", "variant": variant,
+                    "field": key, "reference": reference[key], "observed": primary[key],
+                })
+        # Never persist raw price, full trade history or API credentials.
+        summary[variant] = {
+            "candidates_after_global_cooldown": len(events),
+            "scenario_results": by_scenario,
+            "directions_at_0m_0pips": by_direction,
+            "sessions_at_0m_0pips": by_session,
+            "matches_v2435_exact_5min_reference": True,
+        }
+    signature = _v2436_study_signature(req)
+    # Same pair, settings and historical time period = one study, regardless
+    # of user-selected cohort. Prevent a re-run from relabelling exploration.
+    fingerprint = "|".join((pair, signature, str(first), str(last)))
+    run_id = _v2436_hashlib.sha256(fingerprint.encode()).hexdigest()[:32]
+    return make_json_safe({
+        "version": VERSION,
+        "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "run_id": run_id,
+        "study_signature": signature,
+        "pair": pair,
+        "cohort": req.cohort,
+        "market_mode": req.market_mode,
+        "sampling": req.sampling,
+        "candles_requested": req.candles,
+        "history_end_utc_requested": baseline["history_end_utc_requested"],
+        "window_start_utc": first,
+        "window_end_utc": last,
+        "evaluated": baseline["evaluated"],
+        "cron_utc_minute_offset": req.cron_utc_minute_offset,
+        "cooldown_minutes": req.cooldown_minutes,
+        "reference_expiry_minutes": 5,
+        "historical_delay_minutes": list(V2436_DELAY_MINUTES),
+        "between_windows_embargo_minutes": V2436_EMBARGO_MINUTES,
+        "adverse_entry_pips": list(V2436_ADVERSE_PIPS),
+        "variants": summary,
+        "additional_twelvedata_calls_on_paper_scan": 0,
+        "provider_calls_if_manual": 4 if history_override is None else 0,
+        "same_decision_events_as_v2435": True,
+        "no_future_candles_in_decisions": baseline["no_future_candles_in_decision"],
+        "latency_provenance": {
+            "historical_entry_delay": "SIMULATED_INTEGER_MINUTE_M1_CLOSE_NOT_REAL_LATENCY",
+            "server_request_to_signal": "ONLY_FROM_SEPARATE_OBSERVED_PAPER_SCAN_ROUTE",
+            "broker_quote_or_settlement": "NOT_AVAILABLE",
+        },
+        "warnings": [
+            "Historical entry delays of 0, 1 and 2 minutes are scenario proxies, not actual network latency.",
+            "Minute OHLC cannot resolve 1-59-second slippage or exact broker 5-minute settlement.",
+            "Simulated delayed entry shifts the exact five-minute exit; it does not revise the earlier decision.",
+            "A user-labelled holdout is not guaranteed independently pre-registered.",
+            "A 70/30 split on one period is not external validation; use non-overlapping future windows.",
+            "Historical cross-pair observations may correlate; 30 trades do not prove profitability.",
+            "No order execution, no change to /api/paper/scan or cron.",
+        ],
+    })
+
+
+def _v2436_persist_run(report):
+    _paper_require_storage_config()
+    with _paper_db() as conn:
+        _paper_exec(conn, V2436_RUNS_DDL)
+        found = _paper_exec(conn,
+            "SELECT cohort, report_json FROM v2436_validation_runs WHERE run_id = ?",
+            (report["run_id"],)).fetchone()
+        if found is not None:
+            old = _v2436_json.loads(found["report_json"])
+            if old.get("variants") != report.get("variants"):
+                return {"status": "EXISTING_WINDOW_DIFFERENT_RESULTS_NOT_OVERWRITTEN",
+                        "original_cohort": found["cohort"],
+                        "reason": "Provider candle revision or study code difference; compare reports manually"}
+            return {"status": "ALREADY_STORED_IDENTICAL_WINDOW", "original_cohort": found["cohort"]}
+        _paper_exec(conn, """INSERT INTO v2436_validation_runs (
+            run_id, pair, cohort, study_signature, window_start_utc,
+            window_end_utc, captured_at_utc, report_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO NOTHING""",
+            (report["run_id"], report["pair"], report["cohort"],
+             report["study_signature"], report["window_start_utc"],
+             report["window_end_utc"], pd.Timestamp.now(tz="UTC").isoformat(),
+             _v2436_json.dumps(report, ensure_ascii=False, allow_nan=False)),
+        )
+    return {"status": "PERSISTED_APPEND_ONLY"}
+
+
+def _v2436_interval_overlap(a, b):
+    # Even disjoint decision-time windows can share M1 exit information.
+    # Embargo >= maximum delay (2m) + full 5m expiry, in both directions.
+    guard = pd.Timedelta(minutes=V2436_EMBARGO_MINUTES)
+    a_start, a_end = pd.Timestamp(a["window_start_utc"]), pd.Timestamp(a["window_end_utc"])
+    b_start, b_end = pd.Timestamp(b["window_start_utc"]), pd.Timestamp(b["window_end_utc"])
+    return a_start <= b_end + guard and b_start <= a_end + guard
+
+
+def _v2436_cached_summary(reports, *, pair=None):
+    """Only non-overlapping, same-pair, same-cohort, same-parameter runs aggregate."""
+    reports = [r for r in reports if pair is None or r["pair"] == pair]
+    reports = sorted(reports, key=lambda r: (r["pair"], r["study_signature"],
+                                              r["window_start_utc"], r["run_id"]))
+    annotated = []
+    pool = {}  # (pair, study signature, cohort) -> accepted nonoverlapping windows
+    # Compare holdouts against ALL exploratory windows, irrespective of the
+    # historical order or insertion sequence.
+    exploratory = {}
+    for original in reports:
+        if original["cohort"] == "exploratory":
+            exploratory.setdefault((original["pair"], original["study_signature"]), []).append(original)
+    for r in reports:
+        key = (r["pair"], r["study_signature"], r["cohort"])
+        chosen = pool.setdefault(key, [])
+        overlap = any(_v2436_interval_overlap(r, previous) for previous in chosen)
+        exploration_windows = exploratory.get((r["pair"], r["study_signature"]), [])
+        holdout_separate = (
+            not any(_v2436_interval_overlap(r, x) for x in exploration_windows)
+            if r["cohort"] == "holdout" and exploration_windows else None
+        )
+        # Overlapping holdout is descriptive, NEVER validation evidence.
+        holdout_disqualified = r["cohort"] == "holdout" and holdout_separate is False
+        if not overlap and not holdout_disqualified:
+            chosen.append(r)
+        annotated.append({
+            "run_id": r["run_id"], "pair": r["pair"], "cohort": r["cohort"],
+            "study_signature": r["study_signature"],
+            "window_start_utc": r["window_start_utc"],
+            "window_end_utc": r["window_end_utc"],
+            "excluded_from_aggregate_due_to_overlap": overlap or holdout_disqualified,
+            "excluded_due_to_exploratory_holdout_overlap": holdout_disqualified,
+            "holdout_nonoverlap_with_any_exploratory": holdout_separate,
+            "reference_cooldown": r["variants"]["m5_ema_joint_v2434_reference"]["scenario_results"]["0"]["0.0"],
+        })
+    aggregates = {}
+    for (p, sig, cohort), chosen in pool.items():
+        key = f"{p}|{cohort}|{sig}"
+        variants = {}
+        for name in V2435_M5_VARIANTS:
+            comparisons = {}
+            for delay in V2436_DELAY_MINUTES:
+                by_pip = {}
+                for pip in V2436_ADVERSE_PIPS:
+                    parts = [r["variants"][name]["scenario_results"][str(delay)][str(pip)]
+                             for r in chosen]
+                    wins = sum(x["wins"] for x in parts)
+                    losses = sum(x["losses"] for x in parts)
+                    draws = sum(x["draws"] for x in parts)
+                    stakes = wins + losses + draws
+                    net = round(0.8*wins-losses, 4)
+                    by_pip[str(pip)] = {
+                        "wins": wins, "losses": losses, "draws": draws,
+                        "resolved": stakes,
+                        "unresolved_exact_m1": sum(x["unresolved_exact_m1"] for x in parts),
+                        "win_rate_excluding_draws_percent": round(100*wins/(wins+losses),2) if wins+losses else None,
+                        "model_net_stake_units_at_80pct": net,
+                        "model_return_on_resolved_stakes_percent_at_80pct": round(100*net/stakes,2) if stakes else None,
+                        "low_sample_under_30": stakes < 30,
+                    }
+                comparisons[str(delay)] = by_pip
+            variants[name] = {"scenarios": comparisons}
+        aggregates[key] = {
+            "pair": p, "cohort": cohort, "study_signature": sig,
+            "nonoverlapping_windows": len(chosen), "variants": variants,
+        }
+    return {
+        "version": VERSION, "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "source": "PERSISTED_HISTORICAL_VALIDATION_NO_PROVIDER_CALLS",
+        "requested_pair": pair, "stored_runs": len(annotated),
+        "between_windows_embargo_minutes": V2436_EMBARGO_MINUTES,
+        "runs": annotated, "comparable_nonoverlapping_aggregates": aggregates,
+        "additional_twelvedata_calls": 0,
+        "warnings": [
+            "Aggregates separate cohorts, pairs and study settings; windows with <=7min boundary gaps are excluded.",
+            "Study signatures and chronology do not prove preregistration or independent trade outcomes.",
+            "Holdout overlap check requires exploratory runs of the same pair and settings; label alone does not prove independence.",
+            "A run with no matching exploratory history cannot be claimed externally validated.",
+            "No live broker quotes or seconds-scale historical fills are present.",
+        ],
+    }
+
+
+@app.post("/api/backtest/research/execution-validation-5", dependencies=[Depends(_paper_auth)])
+def v2436_execution_validation(req: V2436ExecutionValidationRequest):
+    """Explicit manual only: four OHLC calls, existing 7/min budget and lock."""
+    if not _TD_LIVE_SCAN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail={
+            "code": "RESEARCH_OR_SCAN_BUSY",
+            "message": "Another scan or research run is already active",
+        }, headers={"Retry-After": "15"})
+    try:
+        _td_claim_credits(TD_LIVE_SCAN_COST, reserve_only=True)
+        report = run_v2436_execution_validation(req)
+        try:
+            report["storage"] = _v2436_persist_run(report)
+        except Exception:
+            logger.exception("v2.4.36 validation storage failure")
+            report["storage"] = {"status": "UNAVAILABLE_RESULTS_NOT_SAVED"}
+        return report
+    finally:
+        _TD_LIVE_SCAN_LOCK.release()
+
+
+@app.get("/api/backtest/research/validation-runs", dependencies=[Depends(_paper_auth)])
+def v2436_validation_runs(pair: str | None = Query(default=None)):
+    """Persistent, append-only research summaries. Zero TwelveData calls."""
+    if pair is not None:
+        pair = pair.strip().upper()
+        if pair not in ALLOWED_PAIRS:
+            raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    with _paper_db() as conn:
+        _paper_exec(conn, V2436_RUNS_DDL)
+        found = _paper_exec(conn, """SELECT report_json FROM v2436_validation_runs
+            ORDER BY window_start_utc ASC, run_id ASC LIMIT 201""").fetchall()
+    if len(found) > 200:
+        raise HTTPException(status_code=422, detail="More than 200 runs; export or archive studies before aggregation")
+    reports = [_v2436_json.loads(row["report_json"]) for row in found]
+    return _v2436_cached_summary(reports, pair=pair)
+
+
+def _v2436_percentiles(values):
+    # Finite non-negative server-side timings only; no synthetic timestamps.
+    vals = sorted(float(x) for x in values if x is not None and math.isfinite(float(x)) and float(x) >= 0)
+    if not vals:
+        return {"observations": 0, "p50_seconds": None, "p90_seconds": None, "max_seconds": None}
+    def nearest(p):
+        return round(vals[max(0, math.ceil(p * len(vals)) - 1)], 3)
+    return {"observations": len(vals), "p50_seconds": nearest(.5),
+            "p90_seconds": nearest(.9), "max_seconds": round(vals[-1], 3)}
+
+
+def _v2436_server_timing_from_rows(rows, hours, *, truncated=False):
+    """Observed server HTTP receipt -> signal-analysis finish, not broker fill.
+
+    The legacy signal_available_at_utc is a M1 candle CLOSE boundary,
+    not a completed signal. NEVER compute wall time against it.
+    """
+    processed = 0
+    receipt_to_scan_done, pipeline_ms, slot_offsets, signal_ages = [], [], [], []
+    fresh, stale, no_http_receipt = 0, 0, 0
+    statuses = {}
+    for row in rows:
+        r = dict(row)
+        processed += 1
+        status = str(r.get("result_status") or "UNKNOWN")
+        statuses[status] = statuses.get(status, 0) + 1
+        fresh += int(r.get("freshness_status") == "FRESH")
+        stale += int(r.get("freshness_status") == "STALE")
+        age = r.get("signal_age_seconds")
+        if age is not None and isinstance(age, (int, float)):
+            signal_ages.append(age)
+        payload = _paper_parse_diagnostic_payload(r.get("last_candles_json"))
+        pipeline = payload.get("_v2419_live_pipeline") or {}
+        audit = (pipeline.get("request_timing_audit_v2430") or {}) if isinstance(pipeline, dict) else {}
+        if not isinstance(audit, dict) or not audit.get("http_application_received_at_utc"):
+            no_http_receipt += 1
+            continue
+        try:
+            receipt = pd.Timestamp(audit["http_application_received_at_utc"])
+            finished = pd.Timestamp(audit["scan_call_finished_at_utc"]) if audit.get("scan_call_finished_at_utc") else None
+            if receipt.tzinfo is None:
+                no_http_receipt += 1
+                continue
+            if finished is not None and finished.tzinfo is not None:
+                receipt_to_scan_done.append((finished-receipt).total_seconds())
+            if audit.get("provider_pipeline_wall_ms") is not None:
+                pipeline_ms.append(float(audit["provider_pipeline_wall_ms"]))
+            if audit.get("seconds_after_inferred_5min_slot") is not None:
+                slot_offsets.append(float(audit["seconds_after_inferred_5min_slot"]))
+        except (TypeError, ValueError):
+            no_http_receipt += 1
+    # Milliseconds are converted to seconds; the raw per-scan sample was
+    # captured in the existing original scan, NOT by a new provider call.
+    return {
+        "version": VERSION, "mode": "RESEARCH_ONLY_NO_EXECUTION",
+        "source": "OBSERVED_PERSISTED_SERVER_PAPER_SCANS_NO_PROVIDER_CALLS",
+        "window_hours": hours, "scans_examined": processed,
+        "truncated_to_safety_limit": bool(truncated),
+        "fresh_scans": fresh, "stale_scans": stale,
+        "status_counts": statuses,
+        "without_v2430_http_receipt_metadata": no_http_receipt,
+        "observed_http_receipt_to_scan_finish": _v2436_percentiles(receipt_to_scan_done),
+        "observed_provider_pipeline_duration": _v2436_percentiles([v/1000 for v in pipeline_ms]),
+        "http_receipt_offset_from_inferred_cron_slot": _v2436_percentiles(slot_offsets),
+        "observed_m1_age_at_paper_freshness_gate": _v2436_percentiles(signal_ages),
+        "negative_m1_age_not_yet_closed": sum(a < 0 for a in signal_ages),
+        "additional_twelvedata_calls": 0,
+        "warnings": [
+            "The true HTTP arrival comes from v2430 audit metadata; scanned_at_utc is written AFTER processing.",
+            "signal_available_at_utc is the CLOSED M1 boundary, not when processing completes.",
+            "scan_call_finished_at_utc is before optional post-analysis paper processing and DB logging.",
+            "Inferred cron slot offset is NOT a verified cron send timestamp.",
+            "Provider publication time, network queuing, user click, broker quotes and settlement are unobserved.",
+            "Observed signal age is at the paper gate and cannot be treated as actual broker fill delay.",
+        ],
+    }
+
+
+@app.get("/api/backtest/research/server-timing", dependencies=[Depends(_paper_auth)])
+def v2436_server_timing(hours: int = Query(default=24, ge=1, le=168),
+                        pair: str | None = Query(default=None)):
+    """Read-only latency observations from persisted paper scans."""
+    if pair is not None:
+        pair = pair.strip().upper()
+        if pair not in ALLOWED_PAIRS:
+            raise HTTPException(status_code=400, detail="Unsupported Forex pair")
+    _paper_initialize()
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=hours)
+    with _paper_db() as conn:
+        if pair:
+            rows = _paper_exec(conn, """SELECT result_status, freshness_status,
+                signal_age_seconds, last_candles_json
+                FROM paper_scan_runs WHERE scanned_at_utc >= ? AND pair = ?
+                ORDER BY scanned_at_utc DESC LIMIT 3001""",
+                (cutoff.isoformat(), pair)).fetchall()
+        else:
+            rows = _paper_exec(conn, """SELECT result_status, freshness_status,
+                signal_age_seconds, last_candles_json
+                FROM paper_scan_runs WHERE scanned_at_utc >= ?
+                ORDER BY scanned_at_utc DESC LIMIT 3001""",
+                (cutoff.isoformat(),)).fetchall()
+    return _v2436_server_timing_from_rows(rows[:3000], hours, truncated=len(rows)>3000)
