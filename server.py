@@ -22,7 +22,7 @@ from twelvedata import TDClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VERSION = "2.4.37"
+VERSION = "2.4.38"
 
 app = FastAPI(
     title="SMC Signal Bot",
@@ -6673,6 +6673,12 @@ def api_health():
         "v2437_optional_scheduler_timestamp_header": "X-Scheduler-Sent-At-UTC_UNVERIFIED",
         "v2437_no_additional_twelvedata_calls": True,
         "v2437_trading_rules_and_paper_gates_unchanged": True,
+        "v2438_timing_optimization_endpoint": "/api/backtest/research/timing-optimization",
+        "v2438_timing_optimization_recent_endpoint": "/api/backtest/research/timing-optimization/recent",
+        "v2438_inferred_slot_not_verified": True,
+        "v2438_historical_sensitivity_shifts_seconds": [2, 5, 10],
+        "v2438_additional_twelvedata_calls": 0,
+        "v2438_cron_freshness_strategy_unchanged": True,
         "v2435_expiry_minutes": 5,
         "v2435_multi_pair_provider_calls": 0,
         "v2435_live_paper_and_cron_unchanged": True,
@@ -10213,3 +10219,278 @@ def v2437_timing_recent(limit: int = Query(default=15,ge=1,le=50),
     return {"version":VERSION,"mode":"RESEARCH_ONLY_NO_EXECUTION",
             "source":"PERSISTED_PAPER_SCANS_NO_PROVIDER_CALLS",
             "scans":out,"additional_twelvedata_calls":0}
+
+
+# =============================================================
+# v2.4.38 — READ-ONLY TIMING OPTIMISATION RESEARCH
+# =============================================================
+# All findings below are based on persisted v2.4.37 audit metadata.
+# No changes to paper scan / cron / providers / scoring / freshness gates.
+# A hypothetical earlier arrival is a fixed-observation sensitivity check,
+# NEVER a replay of actual TwelveData publication or scheduler delivery.
+
+_V2438_SHIFTS_SECONDS = (2, 5, 10)
+_V2438_REASONABLE_RECEIPT_RANGE = (0, 300)  # inferred 5-minute slot only
+
+
+def _v2438_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _v2438_overrun_bucket(excess):
+    """Exclusive zero, inclusive bucket ceilings, in seconds."""
+    n = _v2438_finite_number(excess)
+    if n is None or n <= 0:
+        return 'MISSING_OR_NOT_OVERRUN'
+    if n <= 2:
+        return 'over_0_to_2s'
+    if n <= 5:
+        return 'over_2_to_5s'
+    if n <= 10:
+        return 'over_5_to_10s'
+    return 'over_10s'
+
+
+def _v2438_receipt_bucket(offset):
+    n = _v2438_finite_number(offset)
+    if n is None or not _V2438_REASONABLE_RECEIPT_RANGE[0] <= n < _V2438_REASONABLE_RECEIPT_RANGE[1]:
+        return 'UNKNOWN_OR_INVALID_OFFSET'
+    if n < 10: return '00_to_10s'
+    if n < 20: return '10_to_20s'
+    if n < 25: return '20_to_25s'
+    if n < 30: return '25_to_30s'
+    if n < 35: return '30_to_35s'
+    if n < 60: return '35_to_60s'
+    return '60_to_300s_OFF_CYCLE_OR_LATE_UNVERIFIED'
+
+
+def _v2438_m1_availability_context(m1):
+    lag = _v2438_finite_number(m1.get('expected_minus_filtered_open_seconds'))
+    if lag is None:
+        return 'UNKNOWN_NO_ALIGNED_CLOSED_M1_EVIDENCE'
+    if lag < 0:
+        return 'INVALID_FUTURE_FILTERED_M1'
+    if lag == 0:
+        return 'EXPECTED_CLOSED_M1_SEEN_AT_OBSERVED_REQUEST'
+    if lag <= 60:
+        return 'FILTERED_M1_BEHIND_BY_UP_TO_60S'
+    return 'FILTERED_M1_BEHIND_OVER_60S'
+
+
+def _v2438_scan_projection(row):
+    """Summarize a single saved scan. No model estimation, clock mutation or I/O."""
+    r = dict(row)
+    payload = _paper_parse_diagnostic_payload(r.get('last_candles_json'))
+    pipeline = payload.get('_v2419_live_pipeline') or {}
+    audit = pipeline.get('timing_diagnostics_v2437') if isinstance(pipeline, dict) else None
+    result = {
+        'scan_id': r.get('id'), 'pair': r.get('pair'),
+        'scan_status': r.get('result_status'),
+        'logged_at_utc': r.get('scanned_at_utc'),
+        'has_v2437_audit': isinstance(audit, dict) and audit.get('schema') == 'timing_diagnostics_v2437',
+    }
+    if not result['has_v2437_audit']:
+        return {**result, 'classification': 'LEGACY_NO_V2437_AUDIT'}
+    m1 = audit.get('m1') or {}
+    m1 = m1 if isinstance(m1, dict) else {}
+    rate = audit.get('rate_limit') or {}
+    rate = rate if isinstance(rate, dict) else {}
+    cause = str(audit.get('classified_cause') or 'UNCLASSIFIED')
+    age = _v2438_finite_number(m1.get('paper_gate_age_seconds'))
+    limit = _v2438_finite_number(m1.get('paper_age_limit_seconds'))
+    # Use recorded safety limit only, not a new configurable threshold.
+    excess = round(age-limit, 3) if age is not None and limit is not None and age > limit else None
+    lag_context = _v2438_m1_availability_context(m1)
+    receipt = _v2438_finite_number(audit.get('http_receipt_offset_from_inferred_slot_seconds'))
+    preflight_excess = round(receipt-30, 3) if cause == 'PREFLIGHT_LATE_HTTP_RECEIPT' and receipt is not None and receipt > 30 else None
+    phase = audit.get('phase_durations_seconds') or {}
+    phase = phase if isinstance(phase, dict) else {}
+    observed_pipeline = _v2438_finite_number(phase.get('http_receipt_to_paper_freshness_gate'))
+    scheduler = audit.get('optional_scheduler_send') or {}
+    scheduler = scheduler if isinstance(scheduler, dict) else {}
+    claim = (str(scheduler.get('validation') or 'ABSENT') if scheduler.get('present') else 'ABSENT')
+
+    # Counterfactual DOES NOT claim that moving the HTTP request would have
+    # produced the same broker fill or even the same provider candle response.
+    frozen = {}
+    for seconds in _V2438_SHIFTS_SECONDS:
+        frozen[str(seconds)] = {
+            'paper_age_gate_might_cross_with_frozen_m1_and_processing': (
+                excess is not None and excess <= seconds and
+                cause == 'PAPER_AGE_OVER_30' and
+                lag_context == 'EXPECTED_CLOSED_M1_SEEN_AT_OBSERVED_REQUEST'
+            ),
+            'preflight_gate_only_might_cross_without_provider_evidence': (
+                preflight_excess is not None and preflight_excess <= seconds
+            ),
+        }
+    return {
+        **result,
+        'classification': cause,
+        'classification_evidence': audit.get('classification_evidence'),
+        'm1_diagnosis_context_only': m1.get('provider_diagnosis_context_only'),
+        'm1_availability_context': lag_context,
+        'm1_expected_minus_filtered_seconds': _v2438_finite_number(m1.get('expected_minus_filtered_open_seconds')),
+        'm1_paper_age_seconds': age,
+        'm1_paper_age_limit_seconds': limit,
+        'm1_age_overrun_seconds': excess,
+        'm1_age_overrun_bucket': _v2438_overrun_bucket(excess) if cause == 'PAPER_AGE_OVER_30' else None,
+        'preflight_offset_over_30_seconds': preflight_excess,
+        'preflight_overrun_bucket': _v2438_overrun_bucket(preflight_excess) if cause == 'PREFLIGHT_LATE_HTTP_RECEIPT' else None,
+        'inferred_slot_offset_seconds': receipt,
+        'inferred_slot_offset_bucket': _v2438_receipt_bucket(receipt),
+        'http_receipt_to_gate_seconds': observed_pipeline,
+        'scheduler_claim_quality': claim,
+        'scheduler_send_verified': False,
+        'rate_limit_reason_code': rate.get('reason_code') if r.get('result_status') == 'API_RATE_LIMITED' else None,
+        'rate_limit_origin_evidence': rate.get('origin_evidence') if r.get('result_status') == 'API_RATE_LIMITED' else None,
+        'rate_limit_retry_after_seconds': rate.get('retry_after_seconds') if r.get('result_status') == 'API_RATE_LIMITED' else None,
+        'frozen_observation_what_if_seconds': frozen,
+    }
+
+
+def _v2438_summary_from_rows(rows, hours, *, truncated=False, recent_limit=12):
+    total = len(rows)
+    old = 0
+    cause_counts = _v2437_Counter()
+    statuses_all = _v2437_Counter()
+    stale_age = _v2437_Counter()
+    preflight_age = _v2437_Counter()
+    availability = _v2437_Counter()
+    by_cause_provider = {}
+    receipts_by_status = {}
+    rate_reason = _v2437_Counter()
+    rate_origin = _v2437_Counter()
+    scheduler = _v2437_Counter()
+    observed_pipeline = []
+    recovered_by_frozen_hypothesis = {str(s): {'paper_age_guard_only_conditional':0,
+        'preflight_guard_only_conditional':0} for s in _V2438_SHIFTS_SECONDS}
+    age_stale_expected_seen = 0
+    age_stale_expected_not_seen = 0
+    age_stale_unknown = 0
+    recent = []
+    for row in rows:
+        p = _v2438_scan_projection(row)
+        status = str(p.get('scan_status') or 'UNKNOWN')
+        statuses_all[status] += 1
+        if not p['has_v2437_audit']:
+            old += 1
+            continue
+        cause = p['classification']
+        cause_counts[cause] += 1
+        avail = p['m1_availability_context']
+        availability[avail] += 1
+        by_cause_provider.setdefault(cause, _v2437_Counter())[avail] += 1
+        receipts_by_status.setdefault(status, _v2437_Counter())[p['inferred_slot_offset_bucket']] += 1
+        scheduler[p['scheduler_claim_quality']] += 1
+        if status == 'API_RATE_LIMITED':
+            rate_reason[str(p.get('rate_limit_reason_code') or 'UNKNOWN')] += 1
+            rate_origin[str(p.get('rate_limit_origin_evidence') or 'UNKNOWN')] += 1
+        if cause == 'PAPER_AGE_OVER_30':
+            stale_age[p['m1_age_overrun_bucket']] += 1
+            if avail == 'EXPECTED_CLOSED_M1_SEEN_AT_OBSERVED_REQUEST': age_stale_expected_seen += 1
+            elif avail in ('FILTERED_M1_BEHIND_BY_UP_TO_60S', 'FILTERED_M1_BEHIND_OVER_60S'):
+                age_stale_expected_not_seen += 1
+            else: age_stale_unknown += 1
+        if cause == 'PREFLIGHT_LATE_HTTP_RECEIPT':
+            preflight_age[p['preflight_overrun_bucket']] += 1
+        dur = p['http_receipt_to_gate_seconds']
+        if dur is not None and dur >= 0: observed_pipeline.append(dur)
+        for seconds in _V2438_SHIFTS_SECONDS:
+            evidence = p['frozen_observation_what_if_seconds'][str(seconds)]
+            if evidence['paper_age_gate_might_cross_with_frozen_m1_and_processing']:
+                recovered_by_frozen_hypothesis[str(seconds)]['paper_age_guard_only_conditional'] += 1
+            if evidence['preflight_gate_only_might_cross_without_provider_evidence']:
+                recovered_by_frozen_hypothesis[str(seconds)]['preflight_guard_only_conditional'] += 1
+        if len(recent) < recent_limit:
+            recent.append(p)
+    return {
+        'version': VERSION, 'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'source':'PERSISTED_V2437_TIMING_DIAGNOSTICS_READ_ONLY',
+        'hours':hours, 'scans_examined':total,
+        'v2437_audited_scans':total-old, 'legacy_uninstrumented_scans':old,
+        'truncated_to_safety_limit':bool(truncated),
+        'status_counts_all_scans':dict(statuses_all),
+        'audited_primary_cause_counts':dict(cause_counts),
+        'paper_age_over_30_overrun_buckets':dict(stale_age),
+        'preflight_after_30_overrun_buckets':dict(preflight_age),
+        'm1_availability_context_counts':dict(availability),
+        'm1_availability_by_primary_cause':{k:dict(v) for k,v in by_cause_provider.items()},
+        'paper_age_over_30_breakdown':{'expected_m1_seen_at_observation':age_stale_expected_seen,
+            'filtered_m1_behind_expected':age_stale_expected_not_seen,
+            'unknown_or_invalid_m1_evidence':age_stale_unknown},
+        'receipt_offset_buckets_by_status_inferred_slot_only':{k:dict(v) for k,v in receipts_by_status.items()},
+        'http_receipt_to_freshness_gate_seconds':_v2436_percentiles(observed_pipeline),
+        'scheduler_claim_quality_unverified':dict(scheduler),
+        'new_api_rate_limit_reason_codes':dict(rate_reason),
+        'new_api_rate_limit_origin_evidence':dict(rate_origin),
+        'frozen_observation_sensitivity_not_actual_recovery':{
+            'hypothetical_earlier_http_receipt_seconds':list(_V2438_SHIFTS_SECONDS),
+            'assumptions':'SAME M1 BARS AND DURATION AS OBSERVED; PROVIDER MAY NOT YET HAVE PUBLISHED A BAR',
+            'conditional_guard_crossings':recovered_by_frozen_hypothesis,
+            'does_not_estimate':'CRON_DELIVERY_RELIABILITY_OR_BROKER_TRADE_OUTCOMES',
+        },
+        'recent_audited_examples':recent,
+        'additional_twelvedata_calls':0,
+        'existing_freshness_gate_seconds_unchanged':PAPER_MAX_SIGNAL_AGE_SECONDS,
+        'reference_expiry_minutes_unchanged':5,
+        'changes_to_scan_cron_strategy_or_retry_rules':False,
+        'warnings':[
+            'The 5-minute slot is inferred from HTTP receipt, not a verified external cron scheduled or sent time.',
+            'Earlier HTTP arrival is a frozen-observation sensitivity calculation, not an execution replay or a proven fix.',
+            'M1 availability is known only when the provider was queried; an earlier request may receive different candles.',
+            'PREFLIGHT_LATE_HTTP_RECEIPT skips provider calls; crossing its time guard cannot imply a valid/fresh M1 signal.',
+            'M1 diagnostics are context, not proof of provider outage or publication timestamp.',
+            'No real broker quotes, server queues before HTTP receipt, verified scheduler clock, or second-resolution execution are observed.',
+            'Older v2.4.36 and earlier scans are not backfilled; no changes to expiry, signals, cron, or provider budgets.',
+        ],
+    }
+
+
+def _v2438_read_rows(hours, pair=None, max_results=5001):
+    """Bounded, authenticated-caller-only scan read; no provider access."""
+    if pair is not None:
+        pair = pair.strip().upper()
+        if pair not in ALLOWED_PAIRS:
+            raise HTTPException(status_code=400, detail='Unsupported Forex pair')
+    _paper_initialize()
+    cutoff = _paper_iso(_paper_now() - pd.Timedelta(hours=hours))
+    with _paper_db() as conn:
+        if pair is not None:
+            rows = _paper_exec(conn, '''SELECT id,pair,scanned_at_utc,result_status,last_candles_json
+                FROM paper_scan_runs WHERE scanned_at_utc>=? AND pair=?
+                ORDER BY scanned_at_utc DESC LIMIT ?''', (cutoff,pair,max_results)).fetchall()
+        else:
+            rows = _paper_exec(conn, '''SELECT id,pair,scanned_at_utc,result_status,last_candles_json
+                FROM paper_scan_runs WHERE scanned_at_utc>=?
+                ORDER BY scanned_at_utc DESC LIMIT ?''', (cutoff,max_results)).fetchall()
+    return rows
+
+
+@app.get('/api/backtest/research/timing-optimization', dependencies=[Depends(_paper_auth)])
+def v2438_timing_optimization(hours: int = Query(default=24, ge=1, le=168),
+                              pair: str | None = Query(default=None),
+                              recent_limit: int = Query(default=12, ge=0, le=50)):
+    """Observed age overruns, provider evidence and noncausal shift sensitivity."""
+    rows = _v2438_read_rows(hours, pair, 5001)
+    return make_json_safe(_v2438_summary_from_rows(rows[:5000],hours,
+                                              truncated=len(rows)>5000,
+                                              recent_limit=recent_limit))
+
+
+@app.get('/api/backtest/research/timing-optimization/recent', dependencies=[Depends(_paper_auth)])
+def v2438_timing_optimization_recent(limit: int = Query(default=15,ge=1,le=50),
+                                     hours: int = Query(default=24,ge=1,le=168),
+                                     pair: str | None = Query(default=None)):
+    """Latest already persisted scans, with original evidence provenance."""
+    rows = _v2438_read_rows(hours,pair,limit)
+    return make_json_safe({
+        'version':VERSION, 'mode':'RESEARCH_ONLY_NO_EXECUTION',
+        'source':'PERSISTED_V2437_TIMING_DIAGNOSTICS_READ_ONLY',
+        'hours':hours, 'scans':[ _v2438_scan_projection(row) for row in rows ],
+        'additional_twelvedata_calls':0,
+        'changes_to_scan_cron_strategy_or_retry_rules':False,
+    })
